@@ -4,6 +4,26 @@
 use std::path::PathBuf;
 use voxtype::{config, setup};
 
+/// Print the models of `engine` that are installed and usable.
+///
+/// Goes through the same installed-model detection as `voxtype info models`
+/// and the TUI picker. The three hand-rolled directory probes this replaced
+/// each matched a different hardcoded set of fp32 filenames, so quantized
+/// models were invisible here: an installed `parakeet-tdt-0.6b-v3-int8` ships
+/// `encoder-model.int8.onnx`, which the parakeet probe's
+/// `encoder-model.onnx` test never matched.
+///
+/// Names printed are the values the matching `model` config field takes, so
+/// they can be copied straight into `voxtype config set <engine>.model`.
+fn print_available_models(engine: &str) {
+    let installed = voxtype::model_catalog::installed_models_for(engine);
+    if installed.is_empty() {
+        println!("  available models: (none found)");
+    } else {
+        println!("  available models: {}", installed.join(", "));
+    }
+}
+
 /// Format the `[meeting]` config sections for display in `voxtype config`.
 ///
 /// Extracted so the regression test `config_displays_meeting_section`
@@ -19,12 +39,29 @@ pub(crate) fn format_meeting_config_section(meeting: &config::MeetingConfig) -> 
     let _ = writeln!(s, "  chunk_duration_secs = {}", meeting.chunk_duration_secs);
     let _ = writeln!(s, "  storage_path = {:?}", meeting.storage_path);
     let _ = writeln!(s, "  retain_audio = {}", meeting.retain_audio);
+    if let Some(ref cmd) = meeting.post_meeting_command {
+        let _ = writeln!(s, "  post_meeting_command = {:?}", cmd);
+    }
+    let _ = writeln!(
+        s,
+        "  post_meeting_timeout_secs = {}",
+        meeting.post_meeting_timeout_secs
+    );
     let _ = writeln!(s, "  max_duration_mins = {}", meeting.max_duration_mins);
+    let _ = writeln!(s, "  show_view_on_start = {}", meeting.show_view_on_start);
+    let _ = writeln!(s, "  view = {:?}", meeting.view);
+    let _ = writeln!(s, "  view_opacity = {}", meeting.view_opacity);
 
     let _ = writeln!(s, "\n[meeting.audio]");
     let _ = writeln!(s, "  mic_device = {:?}", meeting.audio.mic_device);
     let _ = writeln!(s, "  loopback_device = {:?}", meeting.audio.loopback_device);
     let _ = writeln!(s, "  echo_cancel = {:?}", meeting.audio.echo_cancel);
+    let _ = writeln!(s, "  echo_guard = {}", meeting.audio.echo_guard);
+    let _ = writeln!(
+        s,
+        "  echo_fuzzy_max_words = {}",
+        meeting.audio.echo_fuzzy_max_words
+    );
 
     let _ = writeln!(s, "\n[meeting.diarization]");
     let _ = writeln!(s, "  enabled = {}", meeting.diarization.enabled);
@@ -50,6 +87,49 @@ pub(crate) fn format_meeting_config_section(meeting: &config::MeetingConfig) -> 
         let _ = writeln!(s, "  remote_api_key = (set)");
     }
     let _ = writeln!(s, "  timeout_secs = {}", meeting.summary.timeout_secs);
+    for (key, value) in [
+        ("omarchy_model", &meeting.summary.omarchy_model),
+        ("openai_url", &meeting.summary.openai_url),
+        ("openai_model", &meeting.summary.openai_model),
+        ("openai_api_key_file", &meeting.summary.openai_api_key_file),
+    ] {
+        if let Some(value) = value {
+            let _ = writeln!(s, "  {key} = {value:?}");
+        }
+    }
+    match meeting.summary.auto {
+        Some(auto) => {
+            let _ = writeln!(s, "  auto = {}", auto);
+        }
+        None => {
+            let _ = writeln!(s, "  auto = (on once an agent is allowed)");
+        }
+    }
+
+    let a = &meeting.assistant;
+    let _ = writeln!(s, "\n[meeting.assistant]");
+    match a.agent {
+        Some(ref agent) => {
+            let _ = writeln!(s, "  agent = {:?}", agent);
+        }
+        None => {
+            let _ = writeln!(s, "  agent = (Omarchy default, then PATH)");
+        }
+    }
+    let _ = writeln!(s, "  local_only = {}", a.local_only);
+    let _ = writeln!(s, "  timeout_secs = {}", a.timeout_secs);
+    let _ = writeln!(s, "  max_transcript_chars = {}", a.max_transcript_chars);
+    match a.open_command.as_deref() {
+        None => {
+            let _ = writeln!(s, "  open_command = (open the meeting view)");
+        }
+        Some(cmd) if cmd.trim().is_empty() => {
+            let _ = writeln!(s, "  open_command = \"\" (no Open action)");
+        }
+        Some(cmd) => {
+            let _ = writeln!(s, "  open_command = {:?}", cmd);
+        }
+    }
 
     s
 }
@@ -72,6 +152,14 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
     println!("  enabled = {}", config.audio.feedback.enabled);
     println!("  theme = {:?}", config.audio.feedback.theme);
     println!("  volume = {}", config.audio.feedback.volume);
+
+    println!("\n[audio.dead_input]");
+    println!("  enabled = {}", config.audio.dead_input.enabled);
+    println!("  window_ms = {}", config.audio.dead_input.window_ms);
+    println!(
+        "  threshold_dbfs = {}",
+        config.audio.dead_input.threshold_dbfs
+    );
 
     // Show current engine
     println!("\n[engine]");
@@ -103,31 +191,7 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
         println!("  (not configured)");
     }
 
-    // Check for available Parakeet models
-    let models_dir = config::Config::models_dir();
-    let mut parakeet_models: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&models_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.contains("parakeet") {
-                    // Check if it has the required ONNX files
-                    let has_encoder = path.join("encoder-model.onnx").exists();
-                    let has_decoder = path.join("decoder_joint-model.onnx").exists()
-                        || path.join("model.onnx").exists();
-                    if has_encoder || has_decoder {
-                        parakeet_models.push(name);
-                    }
-                }
-            }
-        }
-    }
-    if parakeet_models.is_empty() {
-        println!("  available models: (none found)");
-    } else {
-        println!("  available models: {}", parakeet_models.join(", "));
-    }
+    print_available_models("parakeet");
 
     // Show Moonshine status (experimental)
     println!("\n[moonshine] (EXPERIMENTAL)");
@@ -145,30 +209,7 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
         println!("  (not configured)");
     }
 
-    // Check for available Moonshine models
-    let mut moonshine_models: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&models_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.contains("moonshine") {
-                    let has_encoder = path.join("encoder_model.onnx").exists()
-                        || path.join("encoder_model_quantized.onnx").exists();
-                    let has_decoder = path.join("decoder_model_merged.onnx").exists()
-                        || path.join("decoder_model_merged_quantized.onnx").exists();
-                    if has_encoder || has_decoder {
-                        moonshine_models.push(name);
-                    }
-                }
-            }
-        }
-    }
-    if moonshine_models.is_empty() {
-        println!("  available models: (none found)");
-    } else {
-        println!("  available models: {}", moonshine_models.join(", "));
-    }
+    print_available_models("moonshine");
 
     // Show SenseVoice status (experimental)
     println!("\n[sensevoice] (EXPERIMENTAL)");
@@ -187,29 +228,7 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
         println!("  (not configured)");
     }
 
-    // Check for available SenseVoice models
-    let mut sensevoice_models: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&models_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.contains("sensevoice") {
-                    let has_model =
-                        path.join("model.int8.onnx").exists() || path.join("model.onnx").exists();
-                    let has_tokens = path.join("tokens.txt").exists();
-                    if has_model && has_tokens {
-                        sensevoice_models.push(name);
-                    }
-                }
-            }
-        }
-    }
-    if sensevoice_models.is_empty() {
-        println!("  available models: (none found)");
-    } else {
-        println!("  available models: {}", sensevoice_models.join(", "));
-    }
+    print_available_models("sensevoice");
 
     println!("\n[output]");
     println!("  mode = {:?}", config.output.mode);
@@ -231,6 +250,18 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
     }
     println!("  type_delay_ms = {}", config.output.type_delay_ms);
     println!("  pre_type_delay_ms = {}", config.output.pre_type_delay_ms);
+    println!(
+        "  paste_keys = {:?}",
+        config.output.paste_keys.as_deref().unwrap_or("auto")
+    );
+    println!(
+        "  paste_keys_terminal = {:?}",
+        config
+            .output
+            .paste_keys_terminal
+            .as_deref()
+            .unwrap_or("ctrl+shift+v")
+    );
     println!("  restore_clipboard = {}", config.output.restore_clipboard);
     println!(
         "  restore_clipboard_delay_ms = {}",
@@ -282,11 +313,16 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
     }
 
     // Show output chain status
-    let output_status = setup::detect_output_chain().await;
+    let mut output_status = setup::detect_output_chain().await;
+    output_status.primary_method = setup::configured_primary_method(&output_status, &config.output);
     setup::print_output_chain_status(&output_status);
 
     println!("\n---");
     match config::Config::resolve_existing_path() {
+        Some(path) if !path.exists() => println!(
+            "Config file: {:?} (symlink to a missing file, using defaults)",
+            path
+        ),
         Some(path) => println!("Config file: {:?} (loaded)", path),
         None => println!(
             "Config file: {:?} (not found, using defaults; system fallback {:?} also missing)",
@@ -318,6 +354,7 @@ mod tests {
             "[meeting.audio]",
             "[meeting.diarization]",
             "[meeting.summary]",
+            "[meeting.assistant]",
         ] {
             assert!(
                 rendered.contains(header),

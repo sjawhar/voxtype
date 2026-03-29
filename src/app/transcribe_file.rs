@@ -5,6 +5,7 @@
 //! an abstraction from a single use site.
 
 use std::path::PathBuf;
+use voxtype::text::vocabulary::Vocabulary;
 use voxtype::{config, transcribe, vad};
 
 /// Transcribe an audio file
@@ -50,7 +51,7 @@ pub(crate) fn transcribe_file(config: &config::Config, path: &PathBuf) -> anyhow
     // Resample to 16kHz if needed
     let final_samples = if spec.sample_rate != 16000 {
         println!("Resampling from {} Hz to 16000 Hz...", spec.sample_rate);
-        resample(&mono_samples, spec.sample_rate, 16000)
+        voxtype::audio::resampler::resample_buffer(&mono_samples, spec.sample_rate, 16000)
     } else {
         mono_samples
     };
@@ -62,8 +63,13 @@ pub(crate) fn transcribe_file(config: &config::Config, path: &PathBuf) -> anyhow
     );
 
     // Run VAD if enabled
-    if let Ok(Some(vad)) = vad::create_vad(config) {
-        match vad.detect(&final_samples) {
+    let vad = vad::create_vad(config).unwrap_or_else(|e| {
+        eprintln!("{}", vad::unavailable_notice(&config.vad, &e).1);
+        None
+    });
+    if let Some(vad) = vad {
+        println!("VAD backend: {:?}", vad.backend);
+        match vad.detector.detect(&final_samples) {
             Ok(result) => {
                 println!(
                     "VAD: {:.2}s speech ({:.1}% of audio)",
@@ -82,37 +88,67 @@ pub(crate) fn transcribe_file(config: &config::Config, path: &PathBuf) -> anyhow
         }
     }
 
-    // Create transcriber and transcribe
+    // Create transcriber and transcribe. There is no profile here, so the
+    // top-level [vocabulary] is the whole vocabulary.
+    let vocabulary = Vocabulary::global(&config.vocabulary);
     let transcriber = transcribe::create_transcriber(config)?;
+    if let Some(vocabulary) = &vocabulary {
+        transcriber.set_vocabulary(&vocabulary.terms().map(str::to_string).collect::<Vec<_>>());
+    }
     let text = transcriber.transcribe(&final_samples)?;
 
-    println!("\n{}", text);
+    println!(
+        "\n{}",
+        process_transcript(config, vocabulary.as_ref(), &text)
+    );
     Ok(())
 }
 
-/// Simple linear resampling
-fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if from_rate == to_rate {
-        return samples.to_vec();
+/// Apply the configured text pipeline (vocabulary, replacements, spoken
+/// punctuation, filler filtering) to the finished transcript — the same
+/// treatment the daemon gives a batch dictation before output. `voxtype
+/// transcribe` shipped without this, so a config that worked for dictation
+/// silently did nothing here (#581).
+fn process_transcript(
+    config: &config::Config,
+    vocabulary: Option<&Vocabulary>,
+    text: &str,
+) -> String {
+    voxtype::text::TextProcessor::new_for_config(&config.text, config.text_language(), config)
+        .process_with_vocabulary(text, vocabulary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #581: `voxtype transcribe <file>` must honor [text] replacements and
+    /// spoken punctuation like the daemon does.
+    #[test]
+    fn transcript_gets_replacements_and_spoken_punctuation() {
+        let mut config = config::Config::default();
+        config
+            .text
+            .replacements
+            .insert("vox type".to_string(), "voxtype".to_string());
+        config.text.spoken_punctuation = true;
+
+        assert_eq!(
+            process_transcript(&config, None, "I use vox type period"),
+            "I use voxtype."
+        );
     }
 
-    let ratio = to_rate as f64 / from_rate as f64;
-    let new_len = (samples.len() as f64 * ratio).ceil() as usize;
-    let mut output = Vec::with_capacity(new_len);
+    /// The top-level [vocabulary] corrects the transcript as it does a
+    /// dictation without a profile.
+    #[test]
+    fn transcript_gets_the_global_vocabulary() {
+        let config: config::Config = toml::from_str("[vocabulary]\nterms = [\"Voxtype\"]").unwrap();
+        let vocabulary = Vocabulary::global(&config.vocabulary);
 
-    for i in 0..new_len {
-        let src_idx = i as f64 / ratio;
-        let idx = src_idx.floor() as usize;
-        let frac = (src_idx - idx as f64) as f32;
-
-        let sample = if idx + 1 < samples.len() {
-            samples[idx] * (1.0 - frac) + samples[idx + 1] * frac
-        } else {
-            samples.get(idx).copied().unwrap_or(0.0)
-        };
-
-        output.push(sample);
+        assert_eq!(
+            process_transcript(&config, vocabulary.as_ref(), "I use vox type"),
+            "I use Voxtype"
+        );
     }
-
-    output
 }
