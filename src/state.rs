@@ -3,6 +3,7 @@
 //! Defines the states for the push-to-talk workflow:
 //! Idle → Recording → Transcribing → Outputting → Idle
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// Audio samples collected during recording (f32, mono, 16kHz)
@@ -75,6 +76,13 @@ pub enum State {
         /// daemon's cancel path to send N backspaces and rewind text
         /// that was already delivered to the user.
         typed_chars: usize,
+        /// When set, this session targets file output (`--file=path` or
+        /// a `mode = "file"` config/profile), not the live cursor.
+        /// Segments accumulate into `finalized_text` without typing —
+        /// see `StreamingSession::commit_segment_silent` — and the
+        /// daemon writes the accumulated text to this path once the
+        /// backend reports `Ended`.
+        file_output_path: Option<PathBuf>,
     },
 }
 
@@ -171,13 +179,9 @@ impl std::fmt::Display for State {
                 write!(f, "Transcribing ({:.1}s of audio)", duration)
             }
             State::Outputting { text } => {
-                // Use chars() to handle multi-byte UTF-8 characters
-                let preview = if text.chars().count() > 20 {
-                    format!("{}...", text.chars().take(20).collect::<String>())
-                } else {
-                    text.clone()
-                };
-                write!(f, "Outputting: {:?}", preview)
+                // The length, not the words: this is formatted into log
+                // lines at the default level.
+                write!(f, "Outputting ({} chars)", text.chars().count())
             }
             State::Streaming {
                 started_at,
@@ -236,6 +240,16 @@ mod tests {
         assert!(format!("{}", state).starts_with("Recording"));
     }
 
+    /// The state is formatted into log lines at the default level, so the
+    /// outputting state gives the length of the text and none of its words.
+    #[test]
+    fn outputting_display_leaves_the_text_out() {
+        let state = State::Outputting {
+            text: "meet me at the quarry".to_string(),
+        };
+        assert_eq!(format!("{}", state), "Outputting (21 chars)");
+    }
+
     #[test]
     fn test_eager_recording_state() {
         let state = State::EagerRecording {
@@ -274,6 +288,7 @@ mod tests {
             partial_buffer: String::new(),
             finalized_text: String::new(),
             typed_chars: 0,
+            file_output_path: None,
         };
         assert!(state.is_recording());
         assert!(state.is_streaming());
@@ -290,6 +305,7 @@ mod tests {
             partial_buffer: "hel".into(),
             finalized_text: "hello".into(),
             typed_chars: 5,
+            file_output_path: None,
         };
         let display = format!("{}", state);
         assert!(display.starts_with("Streaming"));

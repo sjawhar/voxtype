@@ -1,0 +1,1095 @@
+//! Per-engine model catalogs and on-disk installation checks.
+//!
+//! Extracted from `src/tui/engine.rs` so `voxtype info models --json` and the
+//! TUI's engine picker enumerate the same models. Whisper, Parakeet,
+//! Moonshine and SenseVoice come from the central `setup::model` registry;
+//! the remaining ONNX engines aren't registered there yet, so their
+//! canonical names are listed here.
+
+use std::path::Path;
+
+use crate::config::Config;
+use crate::setup::manifest::read_cached_manifest;
+use crate::setup::model;
+
+/// Every engine name that has a model catalog, in the order the TUI shows
+/// them.
+pub const CATALOG_ENGINES: &[&str] = &[
+    "whisper",
+    "parakeet",
+    "moonshine",
+    "sensevoice",
+    "paraformer",
+    "dolphin",
+    "omnilingual",
+    "cohere",
+    "gguf",
+    "openvino",
+];
+
+/// Models voxtype knows how to download for `engine`.
+pub fn model_catalog(engine: &str) -> Vec<&'static str> {
+    match engine {
+        "whisper" => model::valid_model_names(),
+        "parakeet" => {
+            let mut models = model::valid_parakeet_model_names();
+            models.extend(model::parakeet_gguf_models().iter().map(|entry| entry.name));
+            models
+        }
+        "moonshine" => model::valid_moonshine_model_names(),
+        "sensevoice" => model::valid_sensevoice_model_names(),
+        "paraformer" => vec!["paraformer-zh", "paraformer-en"],
+        "dolphin" => vec!["dolphin-base"],
+        "omnilingual" => vec!["omnilingual-300m"],
+        "cohere" => {
+            let mut models = vec![
+                "cohere-transcribe-q4f16",
+                "cohere-transcribe-q4",
+                "cohere-transcribe-int8",
+                "cohere-transcribe-fp16",
+            ];
+            models.extend(model::cohere_gguf_models().iter().map(|entry| entry.name));
+            models
+        }
+        "gguf" => model::handy_gguf_models()
+            .iter()
+            .map(|entry| entry.name)
+            .collect(),
+        "openvino" => model::valid_openvino_model_names(),
+        _ => Vec::new(),
+    }
+}
+
+/// Choices runnable by this application's compiled backend, not the full registry.
+pub fn supported_model_catalog(engine: &str) -> Vec<&'static str> {
+    model_catalog(engine)
+        .into_iter()
+        .filter(|model| {
+            crate::model_selection::BackendCapabilities::compiled().supports(engine, model)
+        })
+        .collect()
+}
+
+/// Default model name baked into voxtype for each engine. Used when a fresh
+/// `[engine]` table has to be materialized — those structs require `model`
+/// and the validator rejects a partial table.
+pub const fn default_model(engine: &str) -> &'static str {
+    match engine.as_bytes() {
+        b"whisper" => "base.en",
+        b"parakeet" if cfg!(feature = "parakeet-gguf") => "parakeet-ultra-Q8_0.gguf",
+        b"parakeet" => "parakeet-tdt-0.6b-v3",
+        b"moonshine" => "base",
+        b"sensevoice" => "sensevoice-small",
+        b"paraformer" => "paraformer-zh",
+        b"dolphin" => "dolphin-base",
+        b"omnilingual" => "omnilingual-300m",
+        b"cohere" if cfg!(feature = "cohere-gguf") => "cohere-transcribe-03-2026-Q4_K_M.gguf",
+        b"cohere" => "cohere-transcribe-q4f16",
+        b"gguf" => "Qwen3-ASR-0.6B-Q8_0.gguf",
+        b"openvino" => "base.en-int8",
+        _ => "",
+    }
+}
+
+/// Directory a catalog entry occupies under the models dir.
+///
+/// Most engines name the directory exactly as the catalog (and the config
+/// field) does. Moonshine and SenseVoice don't: their config values are short
+/// (`base`, `small`) while the directory carries the engine prefix
+/// (`moonshine-base`, `sensevoice-small`). Anything that looks for files on
+/// disk has to go through here, or it reports installed models as missing.
+pub fn model_dir_name(engine: &str, model: &str) -> String {
+    match engine {
+        "moonshine" => model::moonshine_dir_name(model)
+            .unwrap_or(model)
+            .to_string(),
+        "sensevoice" => model::sensevoice_dir_name(model)
+            .unwrap_or(model)
+            .to_string(),
+        "openvino" => model::openvino_dir_name(model).unwrap_or(model).to_string(),
+        _ => model.to_string(),
+    }
+}
+
+/// The `--model` value that downloads this catalog entry.
+///
+/// Every catalog engine resolves to one (#687); `None` only for engines that
+/// have no catalog at all.
+///
+/// SenseVoice and Moonshine return their directory names rather than their
+/// config values, because the short forms (`small`, `base`, `tiny`) are also
+/// Whisper model names and Whisper wins those collisions in `setup --model`.
+/// The remaining engines' catalog names are already directory names.
+pub fn download_arg(engine: &str, model: &str) -> Option<String> {
+    match engine {
+        "whisper" | "parakeet" | "openvino" | "gguf" => Some(model.to_string()),
+        "sensevoice" | "moonshine" => Some(model_dir_name(engine, model)),
+        "paraformer" | "dolphin" | "omnilingual" | "cohere" => Some(model.to_string()),
+        _ => None,
+    }
+}
+
+/// The command that fetches `model` for `engine`, for missing-model errors.
+/// ONNX and OpenVINO models are served from models.voxtype.io with
+/// verified manifests, so errors point here rather than at an upstream
+/// HuggingFace repo whose layout voxtype doesn't control.
+pub fn download_command(engine: &str, model: &str) -> String {
+    let arg = download_arg(engine, model).unwrap_or_else(|| model.to_string());
+    format!("voxtype setup --download --model {arg}")
+}
+
+/// On-disk location of a model: a single file for Whisper and GGUF models,
+/// a directory for every ONNX engine.
+fn model_path(models_dir: &Path, engine: &str, model: &str) -> std::path::PathBuf {
+    if engine == "gguf" {
+        return crate::model_selection::model_path_in(models_dir, model);
+    }
+    if engine == "whisper" {
+        models_dir.join(format!("ggml-{}.bin", model))
+    } else {
+        models_dir.join(model_dir_name(engine, model))
+    }
+}
+
+/// What the cheap integrity check concluded about a model on disk.
+///
+/// "Cheap" is the whole point: this runs for every model on every listing, so
+/// it may `stat` files and read a few bytes, but never hash them. See
+/// [`verify_model`] for the thorough version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelHealth {
+    /// Nothing on disk.
+    Missing,
+    /// On disk, and nothing checkable contradicts that.
+    Present,
+    /// On disk but demonstrably wrong. Each entry describes one problem in
+    /// terms a user can act on.
+    Corrupt(Vec<String>),
+}
+
+/// How much of a model's integrity could actually be established by hashing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelVerification {
+    /// Every file matched the sha256 recorded when the model was downloaded.
+    Ok,
+    Corrupt(Vec<String>),
+    /// There is nothing on record to compare against. The string says why, so
+    /// a UI can distinguish "checked and fine" from "couldn't check".
+    Unverifiable(&'static str),
+}
+
+/// Cheap integrity check for one model.
+///
+/// What can be checked depends on the engine, because the evidence available
+/// differs (see the module docs on `crate::setup::manifest`):
+///
+/// - ONNX models downloaded since voxtype started caching manifests carry the
+///   publisher's file list and sizes in their own directory, so a size
+///   mismatch or a missing file is detectable by `stat` alone.
+/// - Older ONNX installs have no cached manifest. Their expected file *names*
+///   are still known, so a missing file is detectable; sizes are not, because
+///   the compiled-in numbers have drifted from upstream.
+/// - Whisper models are single flat files with no cached manifest beside them
+///   (the download verifies them against the mirror's manifest, but nothing
+///   is kept on disk to re-check later). The ggml file magic is the one exact
+///   check available offline, and it catches the common failure of an error
+///   page saved under a `.bin` name. A truncated whisper model with intact
+///   magic reads as healthy here.
+pub fn model_health(engine: &str, model: &str) -> ModelHealth {
+    model_health_in(&Config::models_dir(), engine, model)
+}
+
+pub(crate) fn model_health_in(models_dir: &Path, engine: &str, model: &str) -> ModelHealth {
+    let path = model_path(models_dir, engine, model);
+    if !path.exists() {
+        return ModelHealth::Missing;
+    }
+
+    if engine == "whisper" {
+        return match model::validate_download(&path, None, model::ContentCheck::Ggml) {
+            Ok(()) => ModelHealth::Present,
+            Err(e) => ModelHealth::Corrupt(vec![format!("{}: {}", display_name(&path), e)]),
+        };
+    }
+
+    if let Some(gguf) = model::find_gguf_model(model).filter(|gguf| gguf.engine == engine) {
+        return match model::validate_gguf_model(&path, gguf) {
+            Ok(()) => ModelHealth::Present,
+            Err(e) => ModelHealth::Corrupt(vec![format!("{}: {}", display_name(&path), e)]),
+        };
+    }
+
+    if engine == "openvino" {
+        return match model::validate_openvino_model(&path) {
+            Ok(()) => ModelHealth::Present,
+            Err(e) => ModelHealth::Corrupt(vec![format!("{}: {}", display_name(&path), e)]),
+        };
+    }
+
+    let mut problems = Vec::new();
+    match read_cached_manifest(&path) {
+        Some(manifest) => {
+            for file in &manifest.files {
+                let f = path.join(&file.path);
+                match std::fs::metadata(&f) {
+                    Ok(meta) if meta.len() == file.size => {}
+                    Ok(meta) => problems.push(format!(
+                        "{}: {} bytes on disk, manifest says {}",
+                        file.path,
+                        meta.len(),
+                        file.size
+                    )),
+                    Err(_) => problems.push(format!("{}: missing", file.path)),
+                }
+            }
+        }
+        None => {
+            // The registry keys ONNX models by directory name, which is not
+            // the catalog name for moonshine and sensevoice.
+            for name in model::expected_file_names(engine, &model_dir_name(engine, model)) {
+                if !path.join(&name).exists() {
+                    problems.push(format!("{}: missing", name));
+                }
+            }
+        }
+    }
+
+    if problems.is_empty() {
+        ModelHealth::Present
+    } else {
+        ModelHealth::Corrupt(problems)
+    }
+}
+
+/// Hash every file of a model against the manifest recorded at download time.
+///
+/// Reads every byte, so this is only for `voxtype info models --verify`, never
+/// the default listing.
+pub fn verify_model(engine: &str, model: &str) -> ModelVerification {
+    verify_model_in(&Config::models_dir(), engine, model)
+}
+
+pub(crate) fn verify_model_in(models_dir: &Path, engine: &str, model: &str) -> ModelVerification {
+    let path = model_path(models_dir, engine, model);
+
+    // Whatever the cheap check already found is still true, and costs nothing
+    // to report here.
+    if let ModelHealth::Corrupt(problems) = model_health_in(models_dir, engine, model) {
+        return ModelVerification::Corrupt(problems);
+    }
+
+    if engine == "whisper" {
+        return ModelVerification::Unverifiable(
+            "whisper models are published without checksums, so only their \
+             ggml header could be checked",
+        );
+    }
+
+    if let Some(gguf) = model::find_gguf_model(model).filter(|gguf| gguf.engine == engine) {
+        return match model::verify_gguf_model(&path, gguf) {
+            Ok(()) => ModelVerification::Ok,
+            Err(e) => ModelVerification::Corrupt(vec![format!("{}: {}", display_name(&path), e)]),
+        };
+    }
+
+    let Some(manifest) = read_cached_manifest(&path) else {
+        return ModelVerification::Unverifiable(
+            "no manifest was recorded when this model was downloaded; \
+             re-download it to enable verification",
+        );
+    };
+
+    let mut problems = Vec::new();
+    for file in &manifest.files {
+        let f = path.join(&file.path);
+        match model::sha256_file(&f) {
+            Ok(hash) if hash == file.sha256.to_lowercase() => {}
+            Ok(hash) => problems.push(format!(
+                "{}: sha256 {} does not match the manifest's {}",
+                file.path, hash, file.sha256
+            )),
+            Err(e) => problems.push(format!("{}: could not be read ({})", file.path, e)),
+        }
+    }
+
+    if problems.is_empty() {
+        ModelVerification::Ok
+    } else {
+        ModelVerification::Corrupt(problems)
+    }
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Is `model` usable from the models dir for `engine`?
+///
+/// False both for absent models and for present-but-damaged ones, so a caller
+/// offering a picker never lists a model the daemon would fail to load.
+pub fn model_installed(engine: &str, model: &str) -> bool {
+    model_installed_in(&Config::models_dir(), engine, model)
+}
+
+pub(crate) fn model_installed_in(models_dir: &Path, engine: &str, model: &str) -> bool {
+    model_health_in(models_dir, engine, model) == ModelHealth::Present
+}
+
+/// Catalog entries for `engine` that are actually on disk.
+pub fn installed_models_for(engine: &str) -> Vec<String> {
+    model_catalog(engine)
+        .into_iter()
+        .filter(|name| model_installed(engine, name))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// The engine that owns a model name, and the value that engine's
+/// `[section].model` expects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModel {
+    pub engine: &'static str,
+    pub model: String,
+}
+
+/// Resolve a model name (as passed to `--model`) to the engine that owns it.
+///
+/// Whisper registry names win collisions, as they do for `setup --model`:
+/// Moonshine's `base`/`tiny` and SenseVoice's `small` are also Whisper
+/// names, so their prefixed directory forms (`moonshine-base`) are how the
+/// other engines are reached. A path to a `.bin` file is a Whisper model.
+/// Returns `None` for a name no catalog knows.
+pub fn resolve_model(name: &str) -> Option<ResolvedModel> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if model::is_valid_model(name) || name.ends_with(".bin") || name.contains('/') {
+        return Some(ResolvedModel {
+            engine: "whisper",
+            model: name.to_string(),
+        });
+    }
+    CATALOG_ENGINES
+        .iter()
+        .filter(|&&engine| engine != "whisper")
+        .find_map(|&engine| {
+            model_catalog(engine)
+                .into_iter()
+                .find(|entry| *entry == name || model_dir_name(engine, entry) == name)
+                .map(|entry| ResolvedModel {
+                    engine,
+                    model: entry.to_string(),
+                })
+        })
+}
+
+/// How the daemon serves a per-recording `--model` override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverrideRoute {
+    /// Whisper is the active engine and the name isn't another engine's:
+    /// Whisper's model manager serves it, as it always has. That includes
+    /// names only a remote or CLI backend understands.
+    WhisperManager,
+    /// The override names the model the active engine already runs.
+    Active,
+    /// A model the active transcriber can't serve: another engine's, or a
+    /// different model of the active non-Whisper engine.
+    Separate {
+        engine: crate::config::TranscriptionEngine,
+        model: String,
+    },
+}
+
+/// Decide how a `--model` override is served, or why it can't be.
+pub fn override_route(config: &Config, name: &str) -> Result<OverrideRoute, String> {
+    override_route_in(&Config::models_dir(), config, name)
+}
+
+pub(crate) fn override_route_in(
+    models_dir: &Path,
+    config: &Config,
+    name: &str,
+) -> Result<OverrideRoute, String> {
+    use crate::config::TranscriptionEngine;
+
+    let resolved = resolve_model(name);
+    if config.engine == TranscriptionEngine::Whisper
+        && resolved.as_ref().is_none_or(|r| r.engine == "whisper")
+    {
+        if config.whisper.effective_mode() == crate::config::WhisperMode::Local {
+            if resolved.is_none() && crate::transcribe::whisper::model_filename(name).is_none() {
+                return Err(format!(
+                    "Unknown model '{name}'. Run `voxtype info models` to list available models."
+                ));
+            }
+            crate::transcribe::whisper::resolve_model_path_in(models_dir, name).map_err(|e| {
+                if model::is_valid_model(name) {
+                    format!("{e}\nRun: voxtype setup --download --model {name}")
+                } else {
+                    format!("{e}\nCheck the model file path or run `voxtype info models` to list available models.")
+                }
+            })?;
+        }
+        return Ok(OverrideRoute::WhisperManager);
+    }
+    if let Some(problem) = override_problem_in(models_dir, config, name) {
+        return Err(problem);
+    }
+    let resolved = resolved.expect("override_problem rejects unresolvable names");
+    let engine: TranscriptionEngine = resolved
+        .engine
+        .parse()
+        .map_err(|_| format!("Model '{name}' belongs to an unknown engine"))?;
+    if engine == config.engine && resolved.model == config.model_name() {
+        return Ok(OverrideRoute::Active);
+    }
+    Ok(OverrideRoute::Separate {
+        engine,
+        model: resolved.model,
+    })
+}
+
+/// Why a model override can't be used, phrased as a user-facing hint.
+fn override_problem_in(models_dir: &Path, config: &Config, name: &str) -> Option<String> {
+    let Some(resolved) = resolve_model(name) else {
+        return Some(format!(
+            "Unknown model '{name}'. Run `voxtype info models` to list available models."
+        ));
+    };
+    // A Whisper path, or a name a remote/CLI backend resolves itself, can't
+    // be checked against the local models directory.
+    if resolved.engine == "whisper"
+        && (!model::is_valid_model(&resolved.model)
+            || config.whisper.effective_mode() != crate::config::WhisperMode::Local)
+    {
+        return None;
+    }
+    if model_installed_in(models_dir, resolved.engine, &resolved.model) {
+        return None;
+    }
+    let download =
+        download_arg(resolved.engine, &resolved.model).unwrap_or_else(|| resolved.model.clone());
+    Some(format!(
+        "Model '{name}' ({} engine) is not downloaded. Run: voxtype setup --download --model {download}",
+        resolved.engine
+    ))
+}
+
+/// Config for a transcriber serving a `--model` override: the user's
+/// settings with `engine` and its model swapped in. Streaming is switched
+/// off because override recordings take the batch path.
+pub fn override_config(
+    base: &Config,
+    engine: crate::config::TranscriptionEngine,
+    model: &str,
+) -> Config {
+    let mut config = base.clone();
+    config.set_model_for(engine, model);
+    config.whisper.streaming = false;
+    if let Some(parakeet) = config.parakeet.as_mut() {
+        parakeet.streaming = false;
+    }
+    if let Some(openvino) = config.openvino.as_mut() {
+        openvino.streaming = false;
+    }
+    if engine == crate::config::TranscriptionEngine::Whisper
+        && config.whisper.effective_mode() == crate::config::WhisperMode::Remote
+    {
+        // The remote backend sends `remote_model`, not `model`, the same
+        // substitution the Whisper model manager makes for its overrides.
+        config.whisper.remote_model = Some(model.to_string());
+    }
+    config
+}
+
+/// Whether the text of a recording served by `route` (the route of the
+/// `--model` override `name`) counts as English for text cleanup.
+///
+/// The daemon builds one text processor, for the configured engine and
+/// model. An override recording is transcribed by another model, possibly
+/// another engine, so the language rule is asked again of the configuration
+/// that recording runs with: an English-only configured model says nothing
+/// about a multilingual override. `Active` is the configured model itself.
+pub fn override_text_is_english(base: &Config, name: &str, route: &OverrideRoute) -> bool {
+    let config = match route {
+        OverrideRoute::Active => return true,
+        OverrideRoute::WhisperManager => {
+            let mut config = base.clone();
+            config.whisper.model = name.to_string();
+            config
+        }
+        OverrideRoute::Separate { engine, model } => override_config(base, *engine, model),
+    };
+    crate::setup::lard::is_english(config.text_language())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_set::ENGINE_NAMES;
+    use crate::setup::manifest::{write_cached_manifest, Manifest, ManifestFile};
+
+    /// Build a model directory and record a manifest describing exactly what
+    /// was written, the way a real download leaves things.
+    fn install_onnx_model(
+        models_dir: &Path,
+        engine: &str,
+        model: &str,
+        files: &[(&str, &[u8])],
+    ) -> std::path::PathBuf {
+        let dir = models_dir.join(model);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut entries = Vec::new();
+        for (name, bytes) in files {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            entries.push(ManifestFile {
+                path: (*name).to_string(),
+                size: bytes.len() as u64,
+                sha256: model::sha256_file(&path).unwrap(),
+            });
+        }
+        write_cached_manifest(
+            &dir,
+            &Manifest {
+                version: 1,
+                model: model.to_string(),
+                engine: engine.to_string(),
+                files: entries,
+            },
+        );
+        dir
+    }
+
+    /// The cheap tier: with a manifest on disk, a wrong size or a missing file
+    /// is visible from `stat` alone.
+    #[test]
+    fn cached_manifest_sizes_catch_damage_without_hashing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = install_onnx_model(
+            tmp.path(),
+            "parakeet",
+            "parakeet-tdt-0.6b-v3-int8",
+            &[
+                ("encoder-model.int8.onnx", b"encoder bytes"),
+                ("vocab.txt", b"vocab"),
+            ],
+        );
+        assert_eq!(
+            model_health_in(tmp.path(), "parakeet", "parakeet-tdt-0.6b-v3-int8"),
+            ModelHealth::Present
+        );
+
+        // A truncated file: same name, fewer bytes.
+        std::fs::write(dir.join("encoder-model.int8.onnx"), b"enc").unwrap();
+        let problems = match model_health_in(tmp.path(), "parakeet", "parakeet-tdt-0.6b-v3-int8") {
+            ModelHealth::Corrupt(p) => p,
+            other => panic!("expected corrupt, got {:?}", other),
+        };
+        assert_eq!(problems.len(), 1, "{:?}", problems);
+        assert!(
+            problems[0].contains("3 bytes on disk") && problems[0].contains("says 13"),
+            "{:?}",
+            problems
+        );
+
+        // A file that went away entirely.
+        std::fs::remove_file(dir.join("vocab.txt")).unwrap();
+        match model_health_in(tmp.path(), "parakeet", "parakeet-tdt-0.6b-v3-int8") {
+            ModelHealth::Corrupt(p) => {
+                assert!(p.iter().any(|s| s == "vocab.txt: missing"), "{:?}", p)
+            }
+            other => panic!("expected corrupt, got {:?}", other),
+        }
+    }
+
+    /// Models installed before voxtype cached manifests must not be called
+    /// corrupt on the strength of the compiled-in sizes, which have drifted
+    /// from upstream. Only a missing file is provable there.
+    #[test]
+    fn without_a_manifest_sizes_are_not_evidence_but_missing_files_are() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("parakeet-tdt-0.6b-v3-int8");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "encoder-model.int8.onnx",
+            "decoder_joint-model.int8.onnx",
+            "vocab.txt",
+            "config.json",
+        ] {
+            // Sizes nowhere near the compiled-in expectations.
+            std::fs::write(dir.join(name), b"stub").unwrap();
+        }
+        assert_eq!(
+            model_health_in(tmp.path(), "parakeet", "parakeet-tdt-0.6b-v3-int8"),
+            ModelHealth::Present,
+            "compiled-in sizes must not be used as a corruption signal"
+        );
+
+        std::fs::remove_file(dir.join("vocab.txt")).unwrap();
+        assert!(matches!(
+            model_health_in(tmp.path(), "parakeet", "parakeet-tdt-0.6b-v3-int8"),
+            ModelHealth::Corrupt(_)
+        ));
+    }
+
+    /// Whisper has no manifest anywhere, so the ggml header is the only exact
+    /// check. It catches an error page saved under a model name.
+    #[test]
+    fn whisper_health_rests_on_the_ggml_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            model_health_in(tmp.path(), "whisper", "tiny"),
+            ModelHealth::Missing
+        );
+
+        std::fs::write(tmp.path().join("ggml-tiny.bin"), b"lmgg\x00\x01\x02\x03").unwrap();
+        assert_eq!(
+            model_health_in(tmp.path(), "whisper", "tiny"),
+            ModelHealth::Present
+        );
+
+        std::fs::write(tmp.path().join("ggml-tiny.bin"), b"<!DOCTYPE html>").unwrap();
+        match model_health_in(tmp.path(), "whisper", "tiny") {
+            ModelHealth::Corrupt(p) => {
+                assert!(p[0].contains("not a ggml model"), "{:?}", p)
+            }
+            other => panic!("expected corrupt, got {:?}", other),
+        }
+        assert!(!model_installed_in(tmp.path(), "whisper", "tiny"));
+    }
+
+    /// A Parakeet GGUF is one file, checked by its header and pinned size,
+    /// and listed under the parakeet engine only. Without the GGUF branch the
+    /// ONNX checks would look for encoder files inside it and call it corrupt.
+    #[test]
+    fn parakeet_gguf_health_rests_on_header_and_size() {
+        let name = "parakeet-tdt-0.6b-v3-Q8_0.gguf";
+        assert!(model_catalog("parakeet").contains(&name));
+        assert!(!model_catalog("cohere").contains(&name));
+        assert_eq!(
+            resolve_model(name),
+            Some(ResolvedModel {
+                engine: "parakeet",
+                model: name.to_string(),
+            })
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            model_health_in(tmp.path(), "parakeet", name),
+            ModelHealth::Missing
+        );
+
+        // Sparse, so the test does not write the real 740 MB.
+        let size = model::find_gguf_model(name).unwrap().size;
+        let file = std::fs::File::create(tmp.path().join(name)).unwrap();
+        std::io::Write::write_all(&mut &file, b"GGUF").unwrap();
+        file.set_len(size).unwrap();
+        assert_eq!(
+            model_health_in(tmp.path(), "parakeet", name),
+            ModelHealth::Present
+        );
+
+        file.set_len(size - 1).unwrap();
+        assert!(matches!(
+            model_health_in(tmp.path(), "parakeet", name),
+            ModelHealth::Corrupt(_)
+        ));
+    }
+
+    /// Why the slow tier exists: content can rot without the size changing,
+    /// and only hashing sees that.
+    #[test]
+    fn verify_catches_tampering_that_stat_cannot_see() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = install_onnx_model(
+            tmp.path(),
+            "dolphin",
+            "dolphin-base",
+            &[("model.onnx", b"original contents")],
+        );
+        assert_eq!(
+            verify_model_in(tmp.path(), "dolphin", "dolphin-base"),
+            ModelVerification::Ok
+        );
+
+        // Same length, different bytes.
+        std::fs::write(dir.join("model.onnx"), b"tampered contents").unwrap();
+        assert_eq!(
+            model_health_in(tmp.path(), "dolphin", "dolphin-base"),
+            ModelHealth::Present,
+            "the cheap check cannot see a same-size change"
+        );
+        match verify_model_in(tmp.path(), "dolphin", "dolphin-base") {
+            ModelVerification::Corrupt(p) => {
+                assert!(p[0].contains("sha256"), "{:?}", p)
+            }
+            other => panic!("expected corrupt, got {:?}", other),
+        }
+    }
+
+    /// Verification has to distinguish "checked and fine" from "nothing to
+    /// check against", or a UI would show the second as the first.
+    #[test]
+    fn verification_is_explicit_about_what_it_could_not_check() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Every expected file present, but no manifest: nothing to hash
+        // against, which is where every install predating manifest caching
+        // lands.
+        let dir = tmp.path().join("dolphin-base");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in model::expected_file_names("dolphin", "dolphin-base") {
+            std::fs::write(dir.join(name), b"whatever").unwrap();
+        }
+        match verify_model_in(tmp.path(), "dolphin", "dolphin-base") {
+            ModelVerification::Unverifiable(why) => assert!(why.contains("re-download"), "{}", why),
+            other => panic!("expected unverifiable, got {:?}", other),
+        }
+
+        std::fs::write(tmp.path().join("ggml-tiny.bin"), b"lmgg\x00\x01\x02\x03").unwrap();
+        match verify_model_in(tmp.path(), "whisper", "tiny") {
+            ModelVerification::Unverifiable(why) => {
+                assert!(why.contains("without checksums"), "{}", why)
+            }
+            other => panic!("expected unverifiable, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fresh_engine_defaults_match_compiled_backends() {
+        for (engine, gguf_enabled, gguf, legacy) in [
+            (
+                "cohere",
+                cfg!(feature = "cohere-gguf"),
+                "cohere-transcribe-03-2026-Q4_K_M.gguf",
+                "cohere-transcribe-q4f16",
+            ),
+            (
+                "parakeet",
+                cfg!(feature = "parakeet-gguf"),
+                "parakeet-ultra-Q8_0.gguf",
+                "parakeet-tdt-0.6b-v3",
+            ),
+        ] {
+            let expected = if gguf_enabled { gguf } else { legacy };
+            assert_eq!(default_model(engine), expected, "{engine}");
+        }
+    }
+
+    #[test]
+    fn every_catalog_engine_has_models_and_a_default() {
+        for engine in CATALOG_ENGINES {
+            assert!(
+                !model_catalog(engine).is_empty(),
+                "no catalog for '{}'",
+                engine
+            );
+            assert!(
+                !default_model(engine).is_empty(),
+                "no default model for '{}'",
+                engine
+            );
+        }
+    }
+
+    /// SenseVoice is the one engine whose registry uses short names while its
+    /// config value is the directory name, so `default_model` deliberately
+    /// does not appear in `model_catalog`. Pinned here so nobody "fixes" the
+    /// mismatch by changing the default to a name the config field doesn't
+    /// take.
+    #[test]
+    fn sensevoice_catalog_uses_short_names_while_the_default_is_a_dir_name() {
+        let catalog = model_catalog("sensevoice");
+        assert!(catalog.contains(&"small"), "got {:?}", catalog);
+        assert_eq!(default_model("sensevoice"), "sensevoice-small");
+        assert_eq!(
+            model::sensevoice_dir_name("small"),
+            Some("sensevoice-small"),
+            "the short name must still map to the default dir name"
+        );
+
+        // Every other catalog engine names its default directly.
+        for engine in CATALOG_ENGINES {
+            if *engine == "sensevoice" {
+                continue;
+            }
+            let default = default_model(engine);
+            assert!(
+                model_catalog(engine).contains(&default),
+                "default model '{}' for '{}' is not in its own catalog",
+                default,
+                engine
+            );
+        }
+    }
+
+    /// Regression (#662): sensevoice's config value is a short name and the
+    /// downloader writes a differently-named directory. A caller asking "is
+    /// the configured model installed?" passes the config value, so the
+    /// lookup has to resolve it. The configure TUI probed the raw value and
+    /// told users a working model was not downloaded.
+    ///
+    /// Pinned end to end rather than on the name mapping alone, because the
+    /// mapping was always correct — it was the lookup that skipped it.
+    #[test]
+    fn an_installed_sensevoice_model_is_found_by_its_short_config_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_onnx_model(
+            tmp.path(),
+            "sensevoice",
+            "sensevoice-small",
+            &[("model.onnx", b"weights"), ("tokens.txt", b"tokens")],
+        );
+
+        assert!(
+            model_installed_in(tmp.path(), "sensevoice", "small"),
+            "the short config value must resolve to the directory on disk"
+        );
+        assert!(
+            model_installed_in(tmp.path(), "sensevoice", "sensevoice-small"),
+            "the directory name itself must keep working"
+        );
+        assert!(!model_installed_in(tmp.path(), "sensevoice", "medium"));
+    }
+
+    /// The catalog covers every engine `config set engine` accepts, minus
+    /// cloud engines that have no downloadable model.
+    #[test]
+    fn catalog_covers_the_settable_engines() {
+        for name in ENGINE_NAMES {
+            // Cloud engine: settable, with nothing to download.
+            if *name == "deepgram" {
+                continue;
+            }
+            assert!(
+                CATALOG_ENGINES.contains(name),
+                "engine '{}' is settable but has no model catalog",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_engine_has_an_empty_catalog() {
+        assert!(model_catalog("nope").is_empty());
+        assert_eq!(default_model("nope"), "");
+    }
+
+    fn install_whisper_model(models_dir: &Path, model: &str) {
+        // The ggml magic is what the cheap health check looks for.
+        std::fs::write(models_dir.join(format!("ggml-{model}.bin")), b"lmggweights").unwrap();
+    }
+
+    fn parakeet_config(model: &str) -> Config {
+        let mut config = Config::default();
+        config.set_model_for(crate::config::TranscriptionEngine::Parakeet, model);
+        config
+    }
+
+    #[test]
+    fn resolve_model_finds_the_owning_engine() {
+        let whisper = resolve_model("large-v3-turbo").unwrap();
+        assert_eq!(
+            (whisper.engine, whisper.model.as_str()),
+            ("whisper", "large-v3-turbo")
+        );
+
+        let parakeet = resolve_model("parakeet-tdt-0.6b-v2").unwrap();
+        assert_eq!(parakeet.engine, "parakeet");
+
+        let cohere = resolve_model("cohere-transcribe-q4").unwrap();
+        assert_eq!(cohere.engine, "cohere");
+
+        // A Whisper model file given by path.
+        assert_eq!(
+            resolve_model("/models/custom.bin").unwrap().engine,
+            "whisper"
+        );
+
+        assert_eq!(resolve_model("no-such-model"), None);
+        assert_eq!(resolve_model("  "), None);
+    }
+
+    #[test]
+    fn whisper_wins_short_name_collisions() {
+        // `base` is both a Whisper and a Moonshine name; Whisper wins, and the
+        // directory form reaches Moonshine with its config value.
+        assert_eq!(resolve_model("base").unwrap().engine, "whisper");
+        let moonshine = resolve_model("moonshine-base").unwrap();
+        assert_eq!(
+            (moonshine.engine, moonshine.model.as_str()),
+            ("moonshine", "base")
+        );
+    }
+
+    #[test]
+    fn local_whisper_rejects_unknown_override_before_recording() {
+        let tmp = tempfile::tempdir().unwrap();
+        let problem = override_route_in(tmp.path(), &Config::default(), "nonexistent")
+            .expect_err("unknown local models must not reach recording");
+        assert!(problem.contains("nonexistent"), "{problem}");
+        assert!(problem.contains("voxtype info models"), "{problem}");
+    }
+
+    #[test]
+    fn remote_whisper_engine_keeps_its_model_manager_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.whisper.mode = Some(crate::config::WhisperMode::Remote);
+        assert_eq!(config.engine, crate::config::TranscriptionEngine::Whisper);
+        // Remote model names do not require local files.
+        for name in ["large-v3", "gpt-4o-transcribe"] {
+            assert_eq!(
+                override_route_in(tmp.path(), &config, name),
+                Ok(OverrideRoute::WhisperManager),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_engine_override_gets_its_own_transcriber() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_whisper_model(tmp.path(), "base.en");
+        let config = parakeet_config("parakeet-tdt-0.6b-v2");
+        assert_eq!(
+            override_route_in(tmp.path(), &config, "base.en"),
+            Ok(OverrideRoute::Separate {
+                engine: crate::config::TranscriptionEngine::Whisper,
+                model: "base.en".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn overriding_with_the_active_model_needs_nothing_new() {
+        let tmp = tempfile::tempdir().unwrap();
+        install_onnx_model(
+            tmp.path(),
+            "parakeet",
+            "parakeet-tdt-0.6b-v2",
+            &[("encoder-model.onnx", b"e"), ("vocab.txt", b"v")],
+        );
+        let config = parakeet_config("parakeet-tdt-0.6b-v2");
+        assert_eq!(
+            override_route_in(tmp.path(), &config, "parakeet-tdt-0.6b-v2"),
+            Ok(OverrideRoute::Active)
+        );
+    }
+
+    #[test]
+    fn unusable_overrides_fail_with_a_remedy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = parakeet_config("parakeet-tdt-0.6b-v2");
+
+        let unknown = override_route_in(tmp.path(), &config, "no-such-model").unwrap_err();
+        assert!(
+            unknown.contains("Unknown model 'no-such-model'"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("voxtype info models"), "{unknown}");
+
+        let missing = override_route_in(tmp.path(), &config, "moonshine-base").unwrap_err();
+        assert!(missing.contains("not downloaded"), "{missing}");
+        assert!(
+            missing.contains("voxtype setup --download --model moonshine-base"),
+            "{missing}"
+        );
+    }
+    /// English-only cleanup follows the model that made the recording, not
+    /// the configured one (#696).
+    #[test]
+    fn an_override_recording_is_english_only_if_its_own_model_says_so() {
+        use crate::config::TranscriptionEngine::{Cohere, Moonshine, Parakeet};
+        let separate = |engine, model: &str| OverrideRoute::Separate {
+            engine,
+            model: model.to_string(),
+        };
+        let english = |base: &Config, name: &str, route: OverrideRoute| {
+            override_text_is_english(base, name, &route)
+        };
+
+        // English because of the configured model: `base.en` on automatic.
+        let mut by_model = Config::default();
+        by_model.whisper.model = "base.en".into();
+        by_model.whisper.language = crate::config::LanguageConfig::Single("auto".into());
+        assert_eq!(by_model.text_language(), Some("en"));
+        assert!(english(&by_model, "base.en", OverrideRoute::Active));
+        assert!(english(
+            &by_model,
+            "small.en",
+            OverrideRoute::WhisperManager
+        ));
+        assert!(!english(
+            &by_model,
+            "large-v3-turbo",
+            OverrideRoute::WhisperManager
+        ));
+        assert!(!english(
+            &by_model,
+            "/models/ggml-custom.bin",
+            OverrideRoute::WhisperManager
+        ));
+        assert!(english(
+            &by_model,
+            "parakeet-tdt-0.6b-v2",
+            separate(Parakeet, "parakeet-tdt-0.6b-v2")
+        ));
+        assert!(!english(
+            &by_model,
+            "parakeet-tdt-0.6b-v3",
+            separate(Parakeet, "parakeet-tdt-0.6b-v3")
+        ));
+        assert!(!english(
+            &by_model,
+            "moonshine-base-ja",
+            separate(Moonshine, "base-ja")
+        ));
+
+        // English because the engine was told so: another Whisper model
+        // gets the same language, another engine is asked for its own.
+        let mut by_engine = Config::default();
+        by_engine.whisper.model = "large-v3-turbo".into();
+        assert_eq!(by_engine.text_language(), Some("en"));
+        assert!(english(
+            &by_engine,
+            "large-v3",
+            OverrideRoute::WhisperManager
+        ));
+        assert!(!english(
+            &by_engine,
+            "parakeet-tdt-0.6b-v3",
+            separate(Parakeet, "parakeet-tdt-0.6b-v3")
+        ));
+        let mut french_cohere = by_engine.clone();
+        french_cohere.cohere = Some(crate::config::CohereConfig {
+            language: "fr".into(),
+            ..Default::default()
+        });
+        assert!(!english(
+            &french_cohere,
+            "cohere-transcribe-03-2026-Q4_K_M.gguf",
+            separate(Cohere, "cohere-transcribe-03-2026-Q4_K_M.gguf")
+        ));
+
+        // English because the user declared it: that covers a multilingual
+        // override, and still yields to a model that only writes Japanese.
+        let mut declared = parakeet_config("parakeet-tdt-0.6b-v3");
+        declared.text.language = "en".into();
+        assert!(english(
+            &declared,
+            "parakeet-ultra-Q8_0.gguf",
+            separate(Parakeet, "parakeet-ultra-Q8_0.gguf")
+        ));
+        assert!(!english(
+            &declared,
+            "moonshine-base-ja",
+            separate(Moonshine, "base-ja")
+        ));
+    }
+}

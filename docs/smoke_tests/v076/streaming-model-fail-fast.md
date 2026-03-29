@@ -40,6 +40,7 @@ grep -c "is_known_parakeet_model\|is_streaming_compatible_parakeet" \
    ```bash
    systemctl --user restart voxtype
    journalctl --user -u voxtype --since "30 seconds ago" | grep -A8 "Parakeet streaming"
+   # If that prints nothing: journalctl _SYSTEMD_USER_UNIT=voxtype.service --since "30 seconds ago" | grep -A8 "Parakeet streaming"
    ```
 
    Expected error body:
@@ -50,6 +51,6 @@ grep -c "is_known_parakeet_model\|is_streaming_compatible_parakeet" \
      - Disable streaming in config.toml under [parakeet]:
          streaming = false
      - Or switch to the streaming-compatible model:
-         voxtype setup model parakeet-unified-en-0.6b
-     and set [parakeet] model = "parakeet-unified-en-0.6b" in config.toml.
+         voxtype setup --download --model parakeet-unified-en-0.6b
+         voxtype setup model --set parakeet-unified-en-0.6b
    ```

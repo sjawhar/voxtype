@@ -1,0 +1,1441 @@
+import QtQuick
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import Quickshell.Wayland
+import qs.Commons
+import qs.Commons as ShellTheme
+import qs.Ui
+import "components"
+
+// Voxtype settings, as an Omarchy panel plugin.
+//
+//   omarchy-shell shell toggle io.voxtype.settings '{}'
+//   omarchy-shell shell toggle io.voxtype.settings '{"section":"Hotkey"}'
+//
+// or through this plugin's own IPC target, which is what a keybind wants
+// because it needs no JSON payload:
+//
+//   omarchy-shell io.voxtype.settings toggle
+//   omarchy-shell io.voxtype.settings section Hotkey
+//
+// The live meeting view is the same plugin with {"view":"meetings"} (plus an
+// optional "tab" and "meeting_id"), or the `meetings` verb; it also opens by
+// itself when a meeting starts (components/OmarchyMeetingsHost.qml, around the
+// view shared with the standalone shell in quickshell/voxtype-meetings).
+//
+// The panel owns no settings model of its own: `voxtype config schema --json`
+// is the whole source of truth, re-read on every summon and after every write,
+// and each control writes straight back through `voxtype config set`. That
+// keeps the CLI, the TUI, and this panel from disagreeing about defaults.
+//
+// The shell injects `shell` and `manifest`, calls open(payloadJson) on summon
+// and close() on hide, and expects dismissal to route back through
+// shell.hide(id) so its open/closed bookkeeping stays right.
+Item {
+  id: root
+
+  property var shell: null
+  property var manifest: null
+  property string omarchyPath: ""
+
+  property bool opened: false
+  // The selected application view; each history config keeps its own client.
+  property string view: "settings"
+  property var historyHosts: ({})
+  property var activeHistoryHost: null
+
+  // ---------------------------------------------------------------- state
+
+  property var schema: null
+  property var keys: []
+  property var sections: []
+  property string activeSection: ""
+  property string searchText: ""
+  property string engine: ""
+  property string browsingEngine: ""
+  readonly property string catalogEngine: browsingEngine || engine
+  readonly property string catalogLanguage: {
+    for (var i = 0; i < root.keys.length; i++)
+      if (String(root.keys[i].key) === root.catalogEngine + ".language") return String(root.keys[i].file_value || "")
+    return ""
+  }
+  property string voxtypeVersion: ""
+  property string daemonVersionLabel: ""
+  property bool daemonVersionDiffers: false
+  property string configPath: ""
+  property var replacements: ({})
+  property var engineChoices: []
+  property var engines: ({})
+  property var engineAvailability: ({})
+  property var devices: []
+  property var styles: []
+
+  property string schemaError: ""
+  property var errors: ({})
+  property string engineError: ""
+  // engineError came from `config set engine` (Use on an engine with no model)
+  // rather than from `config select-model`.
+  property bool engineErrorIsSwitch: false
+  property string replacementsError: ""
+
+  property string daemonState: ""
+  property bool daemonRunning: false
+  property bool statusKnown: false
+
+  property string unitState: ""
+  property string mainPid: ""
+  property string vramLabel: ""
+  property string vramText: ""
+
+  property string accelState: ""
+  property string accelBackend: ""
+  property string accelEvidence: ""
+
+  property bool restartNeeded: false
+  property string restartFileState: ""
+  property string restartError: ""
+  // The daemon that was running when the banner went up, by main pid. It read
+  // the config before the change, so a different pid means a restart happened
+  // (systemctl, `voxtype setup model`, anything outside the panel) and the
+  // banner's claim is no longer true. Pending until the first unit read after
+  // the change, so a pid from before the change is never taken as the new one.
+  property string restartBaselinePid: ""
+  property bool restartBaselinePending: false
+  // When the config file last changed on disk, for the file watcher's banner.
+  property real configChangedAt: 0
+
+  // model name → message from the download that failed on it.
+  property var downloadErrors: ({})
+
+  // The `setup migrate --json` object, or null. See UpgradeOfferBanner.
+  property var upgradeStatus: null
+  // offer id → message from the accept that failed on it.
+  property var upgradeErrors: ({})
+  property bool upgradeDeclinedHere: false
+  property string upgradeActionError: ""
+  // When the last accept finished. An accept writes the config and restarts
+  // the daemon itself, so the file watcher's "restart needed" for that write
+  // would be a false claim.
+  property real upgradeSettledAt: 0
+
+  // The voxtype binary that could not be started, and the dev.json that named
+  // it if one did. Set by any call that fails to start; cleared by the next
+  // schema read that gets an answer, which only a running binary can give.
+  property string cliMissing: ""
+  property string cliMissingSource: ""
+  // subcommand ("engines", "devices", "styles") → message from its failed run.
+  property var infoErrors: ({})
+
+  // The `setup omarchy --status --json` object, or null.
+  property var pluginLink: null
+  // "Not now" whose recording failed: hidden anyway, for as long as the shell
+  // keeps this panel loaded, rather than asking again on every summon.
+  property bool copyDismissedHere: false
+  // A CLI that predates `copy_dismissed` omits it, which reads as not dismissed.
+  readonly property bool offerReplaceCopy: root.pluginLink !== null
+    && String(root.pluginLink.state || "") === "copy"
+    && String(root.pluginLink.packaged_dir || "") !== ""
+    && root.pluginLink.copy_dismissed !== true
+    && !root.copyDismissedHere
+
+  // The `setup osd --status --json` object, or null (including a CLI that
+  // predates --status, which means no offer).
+  property var osdStatus: null
+  // The schema's `secrets` (values kept outside config.toml, such as the
+  // calendar's iCal link), and per secret key: its status_command answer, the
+  // last Set/Clear failure, what the last one reported, and a count of saves
+  // (each empties the row's field).
+  property var secrets: []
+  property var secretStatus: ({})
+  property var secretErrors: ({})
+  property var secretNotices: ({})
+  property var secretSaves: ({})
+
+  function withEntry(map, key, value) {
+    var next = ({})
+    for (var k in map) next[k] = map[k]
+    next[key] = value
+    return next
+  }
+  // "Not now" whose recording failed: hidden for as long as the shell keeps
+  // this panel loaded, as for the plugin copy banner.
+  property bool osdDismissedHere: false
+  property string osdOfferError: ""
+  // What the panel did (or refused to do) about the last style pick.
+  property string osdStyleNotice: ""
+  // A style pick asked for `osd.frontend = auto`; its write result says so.
+  property bool osdFrontendSwitchPending: false
+
+  readonly property bool offerQuickshellOsd: root.osdStatus !== null
+    && root.osdStatus.offer === true
+    && !root.osdDismissedHere
+
+  function osdFrontendLabel(name) {
+    if (name === "quickshell") return "the Quickshell OSD"
+    if (name === "gtk4") return "the GTK4 OSD"
+    if (name === "native") return "the native OSD"
+    return ""
+  }
+
+  // The Style row's help: which frontend its styles belong to, and what a pick
+  // will do given the frontend in use.
+  readonly property string osdStyleHelp: {
+    var s = root.osdStatus
+    if (!s) return "Styles belong to the Quickshell OSD."
+    var active = String(s.active || "")
+    if (active === "quickshell") return "Styles belong to the Quickshell OSD, which is the OSD in use."
+    var inUse = root.osdFrontendLabel(active)
+    var now = inUse !== "" ? " The OSD in use is " + inUse + "." : " No OSD is available to run."
+    if (s.quickshell_available === true)
+      return "Styles belong to the Quickshell OSD." + now
+        + " Picking a style also sets the OSD frontend to auto, which picks Quickshell."
+    return "Styles belong to the Quickshell OSD, which is not available on this system." + now
+      + " Picking a style changes nothing."
+  }
+
+  readonly property string replacementsSectionName: "Replacements"
+  readonly property bool degraded: schemaError !== "" || cliMissing !== ""
+
+  readonly property var modelOptions: {
+    var info = root.engines[root.engine]
+    // Length walk, not Array.isArray: markModelInstalled rebuilds this list, and
+    // an array crossing a `var` boundary does not reliably answer that question.
+    if (!info || !info.models || info.models.length === undefined) return []
+    var out = []
+    for (var i = 0; i < info.models.length; i++) {
+      var entry = info.models[i]
+      if (!entry) continue
+      var name = String(entry.name)
+      out.push({ value: name, label: entry.installed === true ? name : name + "  (not downloaded)" })
+    }
+    return out
+  }
+
+  readonly property var deviceOptions: {
+    var out = []
+    for (var i = 0; i < root.devices.length; i++) {
+      var entry = root.devices[i]
+      if (!entry) continue
+      var name = String(entry.name)
+      out.push({ value: name, label: entry.default === true ? name + "  (default)" : name })
+    }
+    return out
+  }
+
+  readonly property var styleOptions: {
+    var out = []
+    for (var i = 0; i < root.styles.length; i++) {
+      var entry = root.styles[i]
+      if (!entry) continue
+      var name = String(entry.name)
+      var words = name.split(/[-_]+/)
+      for (var j = 0; j < words.length; j++)
+        words[j] = words[j].toLowerCase() === "hud" ? "HUD" : words[j].charAt(0).toUpperCase() + words[j].slice(1)
+      out.push({ value: name, label: words.join(" "), description: String(entry.description || "") })
+    }
+    return out
+  }
+
+  // Which key holds the model for the engine in effect, and what it says.
+  // Resolved here rather than in the form because the runtime facts line needs
+  // the same answer, and two copies of this loop would be two chances to
+  // disagree about what is loaded.
+  readonly property string modelKey: modelKeyFor(root.engine)
+
+  function modelKeyFor(engine) {
+    for (var i = 0; i < root.keys.length; i++) {
+      var spec = root.keys[i]
+      if (!spec || String(spec.type) !== "dynamic_enum") continue
+      if (String(spec.source || "") !== "models") continue
+      if (spec.engine !== undefined && spec.engine !== null && spec.engine !== ""
+          && String(spec.engine) !== engine) continue
+      return String(spec.key)
+    }
+    return ""
+  }
+
+  // The key the catalog card's Use writes, or "" when the browsed engine's
+  // models cannot be selected from here. Every engine whose model key the
+  // schema lists as a model picker can be switched to: `voxtype config
+  // select-model` commits that engine and its model together
+  // (config_set::select_model), and refuses an engine this binary lacks.
+  readonly property string catalogModelKey: {
+    if (root.catalogEngine === "gguf") return "gguf.model"
+    if (root.catalogEngine === root.engine) return root.modelKey
+    return root.catalogEngine === "" ? "" : modelKeyFor(root.catalogEngine)
+  }
+
+  readonly property string modelValue: {
+    for (var i = 0; i < root.keys.length; i++) {
+      var spec = root.keys[i]
+      if (spec && String(spec.key) === root.modelKey)
+        return spec.value === undefined || spec.value === null ? "" : String(spec.value)
+    }
+    return ""
+  }
+
+  // ---------------------------------------------------------------- lifecycle
+
+  function open(payloadJson) {
+    var payload = {}
+    try { payload = JSON.parse(payloadJson || "{}") || {} } catch (e) {}
+
+    root.view = payload.view === "meetings" ? "meetings" : payload.view === "history" ? "history" : "settings"
+    root.opened = true
+    if (root.view === "history") {
+      var path = payload.config === undefined ? "" : String(payload.config)
+      var host = root.historyHosts[path]
+      if (!host) {
+        host = historyHostFactory.createObject(root, { configPath: path })
+        if (!host) { root.opened = false; return }
+        var next = Object.assign({}, root.historyHosts)
+        next[path] = host
+        root.historyHosts = next
+      }
+      root.activeHistoryHost = host
+      host.window.refresh()
+      return
+    }
+    if (root.view === "meetings") {
+      meetings.select(payload)
+      return
+    }
+    if (cli.downloading) root.browsingEngine = cli.downloadEngine
+    // Re-read on every summon: the config file may have been edited by the
+    // TUI, another shell, or an upgrade since the last time we looked.
+    root.searchText = ""
+    root.errors = ({})
+    root.engineError = ""
+    root.replacementsError = ""
+    root.restartError = ""
+    root.schemaError = ""
+    root.upgradeDeclinedHere = false
+    root.upgradeActionError = ""
+    root.osdOfferError = ""
+    root.osdStyleNotice = ""
+    root.secretErrors = ({})
+    root.secretNotices = ({})
+    if (payload.section !== undefined) root.activeSection = root.canonicalSection(payload.section)
+
+    root.refreshAll()
+
+    // The layer surface is mapped after this returns, so focus has to be taken
+    // once the window exists or Escape and typing land nowhere. The card's key
+    // catcher is the fallback holder; the search field takes it from there when
+    // there is a form to search.
+    Qt.callLater(function() {
+      if (!root.opened) return
+      settingsCard.keyCatcher.forceActiveFocus()
+      if (!root.degraded) sidebar.focusSearch()
+    })
+  }
+
+  // Everything the panel shows comes from one of these. A summon and the
+  // `section` verb on an open panel both re-read all of it: either can follow a
+  // change made behind the panel's back (an upgrade, a new binary, a tray
+  // click after a model update).
+  // The account's full name, offered (as placeholder text) for an unset
+  // meeting.my_name; "" when there is none or the CLI cannot say.
+  property string myNameSuggestion: ""
+
+  function refreshAll() {
+    cli.fetchSchema()
+    cli.fetchStatus()
+    cli.fetchUnit()
+    cli.fetchAccel()
+    cli.fetchModels()
+    cli.fetchEngines()
+    cli.fetchDevices()
+    cli.fetchStyles()
+    cli.fetchUpgrade()
+    cli.fetchPluginLink()
+    cli.fetchOsdStatus()
+    cli.fetchMyName()
+  }
+
+  // A binary that cannot be run cannot vouch for anything shown from its last
+  // answers: the version, the configured model, the daemon state. Showing them
+  // anyway is how a stale dev.json once left the panel presenting an old
+  // release as current, with no error at all.
+  function clearCliState() {
+    root.schema = null
+    root.keys = []
+    root.sections = []
+    root.engine = ""
+    root.voxtypeVersion = ""
+    root.daemonVersionLabel = ""
+    root.daemonVersionDiffers = false
+    root.configPath = ""
+    root.replacements = ({})
+    root.engineChoices = []
+    root.engines = ({})
+    root.engineAvailability = ({})
+    root.devices = []
+    root.styles = []
+    root.daemonState = ""
+    root.daemonRunning = false
+    root.statusKnown = false
+    root.accelState = ""
+    root.accelBackend = ""
+    root.accelEvidence = ""
+    root.upgradeStatus = null
+    root.pluginLink = null
+    root.osdStatus = null
+    root.secrets = []
+    root.secretStatus = ({})
+    root.infoErrors = ({})
+  }
+
+  function noteInfoError(what, message) {
+    var next = ({})
+    for (var k in root.infoErrors) if (k !== what) next[k] = root.infoErrors[k]
+    if (message !== "") next[what] = message
+    root.infoErrors = next
+  }
+
+  readonly property string infoErrorText: {
+    var lines = []
+    for (var k in root.infoErrors) lines.push("voxtype info " + k + " failed: " + root.infoErrors[k])
+    return lines.join("\n")
+  }
+
+  // The sidebar is hidden in the degraded state, and a hidden item cannot hold
+  // focus, so Escape needs a home again.
+  function refocusCard() {
+    Qt.callLater(function() {
+      if (root.opened) settingsCard.keyCatcher.forceActiveFocus()
+    })
+  }
+
+  function close() {
+    root.opened = false
+  }
+
+  function dismiss() {
+    if (root.shell && typeof root.shell.hide === "function")
+      root.shell.hide(root.pluginId)
+    else close()
+  }
+
+  // Anything that opens its own window has to be launched after this panel is
+  // out of the way. The panel is a layer-shell surface on the overlay layer
+  // holding exclusive keyboard focus, so a terminal (or an editor) spawned while
+  // it is up appears *behind* it and never takes focus — the user clicks the
+  // button and, as far as they can tell, nothing happens. Dismiss first, spawn
+  // on the next event-loop pass so the surface is actually gone.
+  function dismissThen(action) {
+    root.dismiss()
+    Qt.callLater(action)
+  }
+
+  // A finished download is a fact the panel already knows, so it does not wait
+  // for the catalog to confirm it. The re-fetch still follows and remains the
+  // authority — this only closes the window where a successful download would
+  // otherwise still be labelled "not downloaded".
+  function markModelInstalled(name) {
+    var wanted = String(name)
+    var next = ({})
+    for (var engineName in root.engines) {
+      var info = root.engines[engineName]
+      var models = info ? info.models : null
+      if (!models || models.length === undefined) {
+        next[engineName] = info
+        continue
+      }
+      var copied = []
+      var changed = false
+      for (var i = 0; i < models.length; i++) {
+        var entry = models[i]
+        if (entry && String(entry.name) === wanted && entry.installed !== true) {
+          var updated = ({})
+          for (var f in entry) updated[f] = entry[f]
+          updated.installed = true
+          copied.push(updated)
+          changed = true
+        } else {
+          copied.push(entry)
+        }
+      }
+      if (!changed) {
+        next[engineName] = info
+        continue
+      }
+      var copiedInfo = ({})
+      for (var k in info) copiedInfo[k] = info[k]
+      copiedInfo.models = copied
+      next[engineName] = copiedInfo
+    }
+    root.engines = next
+  }
+
+  function noteDownloadError(engine, model, message) {
+    var identity = engine + ":" + model
+    var next = ({})
+    for (var k in root.downloadErrors) if (k !== identity) next[k] = root.downloadErrors[k]
+    if (message !== "") next[identity] = message
+    root.downloadErrors = next
+  }
+
+  function noteUpgradeError(offerId, message) {
+    var next = ({})
+    for (var k in root.upgradeErrors) if (k !== offerId) next[k] = root.upgradeErrors[k]
+    if (message !== "") next[offerId] = message
+    root.upgradeErrors = next
+  }
+
+  function acceptUpgrade(offerId) {
+    if (cli.downloading) return
+    var model = ""
+    var offers = root.upgradeStatus ? root.upgradeStatus.offers : null
+    if (offers && offers.length !== undefined)
+      for (var i = 0; i < offers.length; i++)
+        if (offers[i] && String(offers[i].id) === offerId) model = String(offers[i].model || "")
+    root.noteUpgradeError(offerId, "")
+    root.upgradeActionError = ""
+    cli.startUpgrade(offerId, model)
+  }
+
+  // A config change the running daemon has not read.
+  function noteRestartNeeded() {
+    if (!root.restartNeeded) {
+      root.restartBaselinePending = true
+      cli.fetchUnit()
+    }
+    root.restartNeeded = true
+  }
+
+  // Styles belong to the Quickshell OSD. A pick on another frontend is never a
+  // silent no-op: with Quickshell available the frontend goes to auto as well
+  // (and the row says so); without it nothing is written and the row says why.
+  // A CLI without `setup osd --status` gives no answer, so the pick is written
+  // as it always was.
+  function setStyle(value) {
+    var s = root.osdStatus
+    root.osdStyleNotice = ""
+    if (!s || String(s.active || "") === "quickshell") {
+      cli.setKey("osd.style", value)
+      return
+    }
+    if (s.quickshell_available === true) {
+      root.osdFrontendSwitchPending = true
+      cli.setKey("osd.style", value)
+      cli.setKey("osd.frontend", "auto")
+      return
+    }
+    root.osdStyleNotice = "Not changed: styles need the Quickshell OSD, which is not available on this system."
+    // Put the picker back on the value the config actually holds.
+    form.revertRow("osd.style")
+  }
+
+  function requestSet(key, value) {
+    if (String(key) === "osd.style") root.setStyle(value)
+    else cli.setKey(key, value)
+  }
+
+  function switchToQuickshellOsd() {
+    root.osdOfferError = ""
+    cli.useAutoOsd()
+  }
+
+  function startModelDownload(name) {
+    var info = root.engines[root.catalogEngine]
+    var argument = name
+    if (info && info.models && info.models.length !== undefined) {
+      for (var i = 0; i < info.models.length; i++) {
+        var entry = info.models[i]
+        if (entry && String(entry.name) === name && entry.download_arg)
+          argument = String(entry.download_arg)
+      }
+    }
+    root.noteDownloadError(root.catalogEngine, name, "")
+    cli.startDownload(name, argument, root.catalogEngine)
+  }
+
+  // ---------------------------------------------------------------- ipc
+  //
+  // A second way in, for keybinds and scripts: `omarchy-shell
+  // io.voxtype.settings toggle` instead of `omarchy-shell shell toggle
+  // io.voxtype.settings '{}'`. Both land in the same place — every verb here
+  // routes through the shell's summon/hide rather than flipping `opened`
+  // directly, so the shell's own record of which panels are open stays right
+  // and the existing summon path is untouched.
+  //
+  // The handler only exists while this item does, which is why the manifest
+  // sets `keepLoaded`: without it the panel is instantiated on summon and the
+  // target would be missing exactly when a keybind needs it.
+
+  readonly property string pluginId: (root.manifest && root.manifest.id) || "io.voxtype.settings"
+
+  function requestOpen(payloadJson) {
+    if (!root.shell || typeof root.shell.summon !== "function") return "no-shell"
+    return root.shell.summon(root.pluginId, payloadJson) ? "ok" : "unknown"
+  }
+
+  IpcHandler {
+    target: "io.voxtype.settings"
+
+    function open(): string {
+      // Already up: leave the panel as the user left it rather than resetting
+      // its search and section.
+      if (root.opened && root.view === "settings") return "ok"
+      return root.requestOpen("{}")
+    }
+
+    function close(): string {
+      if (!root.shell || typeof root.shell.hide !== "function") return "no-shell"
+      return root.shell.hide(root.pluginId) ? "ok" : "unknown"
+    }
+
+    function toggle(): string {
+      if (!root.shell || typeof root.shell.toggle !== "function") return "no-shell"
+      root.shell.toggle(root.pluginId, "{}")
+      return "ok"
+    }
+
+    // Opens on a named section, or jumps to it if the panel is already up. An
+    // unknown name lands on the first section, same as a stale payload does.
+    function section(name: string): string {
+      var wanted = root.canonicalSection(name || "")
+      if (wanted === "") return "usage: section <name>"
+      if (root.opened && root.view === "settings") {
+        // The tray's "Model update available" lands here on an open panel,
+        // and so can a jump made after the binary or config changed. Re-read
+        // everything, as a summon does, not just the upgrade offers.
+        root.refreshAll()
+        // With no schema there are no sections to check against yet. Aim at
+        // the one asked for; the schema read lands on it if it exists, or on
+        // the first section if not, as a summon with a stale payload does.
+        if (root.degraded) {
+          root.activeSection = wanted
+          return "ok"
+        }
+        if (root.sections.indexOf(wanted) === -1) return "unknown section: " + wanted
+        root.activeSection = wanted
+        root.searchText = ""
+        sidebar.searchField.text = ""
+        form.clearHighlight()
+        return "ok"
+      }
+      return root.requestOpen(JSON.stringify({ section: wanted }))
+    }
+
+    // History uses an immutable client for each explicit configuration.
+    function history(): string {
+      return root.requestOpen(JSON.stringify({ view: "history" }))
+    }
+
+    function historyConfig(path: string): string {
+      return root.requestOpen(JSON.stringify({ view: "history", config: path }))
+    }
+
+    // The live meeting view, or a no-op if it is already up.
+    function meetings(): string {
+      if (root.opened && root.view === "meetings") return "ok"
+      return root.requestOpen(JSON.stringify({ view: "meetings" }))
+    }
+
+    // Restarts the daemon, not the panel — the same button the restart banner
+    // offers, reachable without opening anything. There is deliberately no
+    // `status` verb: `voxtype status --format json` already answers that, and a
+    // closed panel has not asked the daemon anything yet.
+    function restart(): string {
+      cli.restartDaemon()
+      return "ok"
+    }
+
+    // Starts the same download the model row's button starts, tracked by the
+    // same progress and reported by the same header chip. Worth having for its
+    // own sake — it is the only way to drive a download without a pointer — and
+    // it makes the download path scriptable alongside the other verbs.
+    function download(model: string): string {
+      var name = String(model || "")
+      if (name === "") return "usage: download <model>"
+      if (cli.downloading) return "busy: already downloading " + cli.downloadModel
+      root.startModelDownload(name)
+      return "ok"
+    }
+
+    function cancelDownload(): string {
+      if (!cli.downloading) return "idle"
+      cli.cancelDownload()
+      return "ok"
+    }
+  }
+
+  // ---------------------------------------------------------------- schema
+
+  // Keep existing IPC callers and older executable schemas usable without
+  // inventing any settings that the executable did not advertise.
+  function canonicalSection(name) {
+    return String(name) === "Text" ? "Text Cleanup" : String(name)
+  }
+
+  function applySchema(next) {
+    root.schemaError = ""
+    root.cliMissing = ""
+    root.cliMissingSource = ""
+    root.schema = next
+    // VoxtypeCli validates the parsed JSON array before emitting it. Crossing
+    // its signal(var) can wrap it as a QML sequence: length/indexing survive,
+    // but Array.isArray does not. Rejecting that wrapper hides every section.
+    var normalized = []
+    var restartValues = []
+    var incoming = next.keys && next.keys.length !== undefined ? next.keys : []
+    for (var i = 0; i < incoming.length; ++i) {
+      if (!incoming[i]) continue
+      var spec = ({})
+      for (var key in incoming[i]) spec[key] = incoming[i][key]
+      spec.section = canonicalSection(spec.section || "")
+      normalized.push(spec)
+      if (String(spec.key).indexOf("history.") !== 0)
+        restartValues.push([String(spec.key), spec.file_value])
+    }
+    // Scalars use file-layer values rather than environment overrides or TOML
+    // formatting. Replacements and profiles are separate canonical structures;
+    // profile vocabulary is cached at daemon startup. Our own live History
+    // writes must not create or clear an unrelated restart requirement.
+    var restartState = JSON.stringify([restartValues, next.replacements || ({}), next.profiles || ({})])
+    if (root.configPath === String(next.config_path || "")
+        && root.restartFileState !== "" && root.restartFileState !== restartState
+        && !cli.upgrading && Date.now() - root.upgradeSettledAt > 2000
+        && cli.restartRequestedAt < root.configChangedAt)
+      root.noteRestartNeeded()
+    root.restartFileState = restartState
+    root.keys = normalized
+    var secrets = []
+    var incomingSecrets = next.secrets && next.secrets.length !== undefined ? next.secrets : []
+    for (var si = 0; si < incomingSecrets.length; ++si) {
+      if (!incomingSecrets[si] || !incomingSecrets[si].key) continue
+      var secret = ({})
+      for (var sf in incomingSecrets[si]) secret[sf] = incomingSecrets[si][sf]
+      secret.section = canonicalSection(secret.section || "")
+      secrets.push(secret)
+    }
+    root.secrets = secrets
+    cli.fetchSecretStatuses(secrets)
+    root.activeSection = canonicalSection(root.activeSection)
+    root.engine = next.engine === undefined || next.engine === null ? "" : String(next.engine)
+    root.voxtypeVersion = next.voxtype_version ? String(next.voxtype_version) : ""
+    root.daemonVersionLabel = next.daemon_version_label ? String(next.daemon_version_label) : ""
+    root.daemonVersionDiffers = next.daemon_version_differs === true
+    root.configPath = next.config_path ? String(next.config_path) : ""
+    root.replacements = (next.replacements && typeof next.replacements === "object") ? next.replacements : ({})
+    root.sections = computeSections(root.keys, next.replacements !== undefined)
+    root.engineChoices = computeEngineChoices(root.keys)
+
+    if (root.sections.indexOf(root.activeSection) === -1)
+      root.activeSection = root.sections.length > 0 ? root.sections[0] : ""
+
+    // Delegates are rebuilt from scratch on a new schema, so any focus they
+    // were holding is gone with them.
+    form.activeEditors = 0
+  }
+
+  // Sidebar order is schema order: the first time a section name appears in
+  // keys[] is where it sits.
+  function computeSections(list, hasReplacements) {
+    var out = []
+    var seen = ({})
+    for (var i = 0; i < list.length; i++) {
+      var spec = list[i]
+      if (!spec) continue
+      // A key belonging to another engine must not conjure a section that has
+      // nothing in it.
+      if (spec.engine !== undefined && spec.engine !== null && spec.engine !== ""
+          && String(spec.engine) !== root.engine) continue
+      var section = String(spec.section || "")
+      if (section === "" || seen[section]) continue
+      seen[section] = true
+      out.push(section)
+    }
+    if (hasReplacements) out.push(root.replacementsSectionName)
+    return out
+  }
+
+  function computeEngineChoices(list) {
+    for (var i = 0; i < list.length; i++) {
+      var spec = list[i]
+      if (spec && String(spec.key) === "engine" && spec.choices
+          && spec.choices.length !== undefined) return spec.choices
+    }
+    return []
+  }
+
+  // ---------------------------------------------------------------- writes
+
+  function recordError(key, message, subcommand) {
+    if (key === "engine") {
+      root.engineError = message
+      root.engineErrorIsSwitch = subcommand === "set"
+      return
+    }
+    if (key.indexOf("text.replacements.") === 0) {
+      root.replacementsError = message
+      return
+    }
+    var next = ({})
+    for (var k in root.errors) next[k] = root.errors[k]
+    next[key] = message
+    root.errors = next
+  }
+
+  function clearError(key) {
+    if (key === "engine") root.engineError = ""
+    if (key.indexOf("text.replacements.") === 0) root.replacementsError = ""
+    if (root.errors[key] === undefined) return
+    var next = ({})
+    for (var k in root.errors) if (k !== key) next[k] = root.errors[k]
+    root.errors = next
+  }
+
+  VoxtypeCli {
+    id: cli
+    manifest: root.manifest
+
+    onSchemaLoaded: function(next) { root.applySchema(next) }
+    onSchemaFailed: function(message) {
+      // It ran, so whatever it said is the error now, not a missing binary.
+      root.cliMissing = ""
+      root.cliMissingSource = ""
+      root.schemaError = message
+      root.keys = []
+      root.sections = []
+      root.refocusCard()
+    }
+    onCliUnavailable: function(bin) {
+      var wasDegraded = root.degraded
+      root.cliMissing = bin
+      root.cliMissingSource = cli.binSource
+      root.clearCliState()
+      if (!wasDegraded) root.refocusCard()
+    }
+    onInfoFailed: function(what, message) {
+      root.noteInfoError(what, message)
+      // An empty list is what the panel already survives when a build lacks
+      // the reader; a stale one is a claim about a binary that just failed.
+      if (what === "engines") root.engineAvailability = ({})
+      else if (what === "devices") root.devices = []
+      else if (what === "styles") root.styles = []
+    }
+    onPluginLinkLoaded: function(status) { root.pluginLink = status }
+    onOsdStatusLoaded: function(status) { root.osdStatus = status }
+    onMyNameLoaded: function(answer) { root.myNameSuggestion = answer && answer.suggestion ? String(answer.suggestion) : "" }
+    onSecretStatusLoaded: function(key, status) {
+      root.secretStatus = root.withEntry(root.secretStatus, key, status)
+    }
+    onSecretActionFinished: function(key, action, ok, message, result) {
+      root.secretErrors = root.withEntry(root.secretErrors, key, ok ? "" : message)
+      var notice = ""
+      if (ok && action === "set") {
+        root.secretSaves = root.withEntry(root.secretSaves, key, (root.secretSaves[key] || 0) + 1)
+        var host = result && result.host ? String(result.host) : ""
+        var n = result ? result.events : null
+        notice = host === "" ? "Saved." : "Linked to " + host + (n === null || n === undefined ? "." :
+          ": " + n + (n === 1 ? " event" : " events") + " in the next 48 hours.")
+      }
+      if (ok && action === "clear") notice = "Removed."
+      root.secretNotices = root.withEntry(root.secretNotices, key, notice)
+      // The schema carries set/host/last_error; reading it again also reads
+      // every status_command again.
+      cli.fetchSchema()
+    }
+    onOsdActionFinished: function(action, ok, message) {
+      if (action === "use-auto") {
+        if (ok) {
+          // The config changed; the panel's restart flow is what makes it
+          // live, with its own validation and error banner.
+          cli.restartDaemon()
+          cli.fetchSchema()
+        } else {
+          root.osdOfferError = message
+        }
+      } else if (!ok) {
+        console.warn("Voxtype panel: could not record Not now for the OSD offer (" + message
+                     + "); hiding it for this session")
+        root.osdDismissedHere = true
+      }
+      cli.fetchOsdStatus()
+    }
+    onCopyDismissFinished: function(ok, message) {
+      if (!ok) {
+        console.warn("Voxtype panel: could not record Not now (" + message + "); hiding the banner for this session")
+        root.copyDismissedHere = true
+      }
+      cli.fetchPluginLink()
+    }
+    onModelsLoaded: function(engines) { root.engines = engines }
+    onDevicesLoaded: function(devices) {
+      root.noteInfoError("devices", "")
+      root.devices = devices
+    }
+    onStylesLoaded: function(styles) {
+      root.noteInfoError("styles", "")
+      root.styles = styles
+    }
+    onEnginesLoaded: function(list) {
+      root.noteInfoError("engines", "")
+      var next = ({})
+      for (var i = 0; i < list.length; i++) {
+        var entry = list[i]
+        if (entry && entry.name !== undefined) next[String(entry.name)] = entry.compiled === true
+      }
+      root.engineAvailability = next
+    }
+    onStatusLoaded: function(state, running) {
+      root.daemonState = state
+      root.daemonRunning = running
+      root.statusKnown = true
+    }
+    onUnitLoaded: function(activeState, pid) {
+      root.unitState = activeState
+      root.mainPid = pid
+      if (root.restartNeeded) {
+        if (root.restartBaselinePending) {
+          root.restartBaselinePending = false
+          root.restartBaselinePid = pid
+        } else if (pid !== "" && pid !== root.restartBaselinePid) {
+          // Restarted outside the panel: the new process read the new config.
+          root.restartNeeded = false
+          root.restartError = ""
+          accelAfterRestart.restart()
+        }
+      }
+      // The GPU query needs the pid to attribute memory to, so it follows the
+      // unit rather than running beside it.
+      cli.fetchVram(pid)
+    }
+    onVramLoaded: function(label, text) {
+      root.vramLabel = label
+      root.vramText = text
+    }
+    onAccelLoaded: function(state, backend, evidence) {
+      root.accelState = state
+      root.accelBackend = backend
+      root.accelEvidence = evidence
+    }
+    onWriteSucceeded: function(key) {
+      root.clearError(key)
+      // History refreshes its settings and privacy generation without a
+      // restart. Do not imply a saved pause needs one, or clear a restart
+      // already required by an unrelated setting.
+      if (key.indexOf("history.") !== 0) root.noteRestartNeeded()
+      root.restartError = ""
+      cli.fetchSchema()
+      if (key === "engine") cli.fetchModels()
+      if (key.indexOf("osd.") === 0) cli.fetchOsdStatus()
+      if (key === "osd.frontend" && root.osdFrontendSwitchPending) {
+        root.osdFrontendSwitchPending = false
+        root.osdStyleNotice = "Styles belong to the Quickshell OSD, so the OSD frontend was also set to auto, which picks Quickshell."
+      }
+    }
+    onWriteFailed: function(key, message, subcommand) {
+      root.recordError(key, message, subcommand)
+      form.revertRow(key)
+      if (key === "osd.frontend" && root.osdFrontendSwitchPending) {
+        root.osdFrontendSwitchPending = false
+        root.osdStyleNotice = "The style was saved, but the OSD frontend could not be set to auto, so it will not show: " + message
+      }
+      // The control is showing a value the config never took; the schema is
+      // the only thing that knows what it actually holds now.
+      cli.fetchSchema()
+    }
+    onDownloadFinished: function(model, ok, message) {
+      // A cancellation reports ok=false with no message: the user asked for it,
+      // so there is nothing to tell them.
+      root.noteDownloadError(cli.downloadEngine, model, ok ? "" : message)
+      // Re-read authoritative per-engine status. Short catalog names can be
+      // shared by multiple engines; do not optimistically mark all of them.
+      // The catalog is what says whether the file is on disk now, so re-read it
+      // either way — a cancelled or failed download may still have left a
+      // partial state worth reflecting.
+      cli.fetchModels()
+    }
+    onUpgradeLoaded: function(status) { root.upgradeStatus = status }
+    onUpgradeFinished: function(offerId, ok, message) {
+      // Cancel reports no message, and a cancel or a failure leaves the
+      // current model and config as they were, so the offer is retried with
+      // the same button.
+      root.noteUpgradeError(offerId, ok ? "" : message)
+      if (ok) {
+        // `--accept` switched the model and restarted the daemon itself.
+        root.upgradeSettledAt = Date.now()
+        root.restartNeeded = false
+        root.restartError = ""
+        cli.fetchSchema()
+        cli.fetchStatus()
+        accelAfterRestart.restart()
+      }
+      cli.fetchModels()
+      cli.fetchUpgrade()
+    }
+    onDeclineFinished: function(ok, message) {
+      if (ok) root.upgradeDeclinedHere = true
+      root.upgradeActionError = message
+      cli.fetchUpgrade()
+    }
+    onCleanupFinished: function(ok, message) {
+      root.upgradeActionError = message
+      cli.fetchModels()
+      cli.fetchUpgrade()
+    }
+    onRestarted: function(ok, message) {
+      if (ok) {
+        cli.fetchUpgrade()
+        root.restartNeeded = false
+        root.restartError = ""
+        // A restart is the one moment acceleration can change: the daemon has
+        // just re-read the config and re-picked a backend. The reading is stale
+        // until the new process has got far enough to say so, hence the delay.
+        accelAfterRestart.restart()
+      } else {
+        root.restartError = message
+      }
+    }
+  }
+
+  Timer {
+    id: accelAfterRestart
+    interval: 2500
+    repeat: false
+    onTriggered: cli.fetchAccel()
+  }
+
+  Timer {
+    id: poll
+    property int ticks: 0
+
+    interval: 5000
+    running: root.opened && root.view === "settings" && !root.degraded
+    repeat: true
+    onTriggered: {
+      cli.fetchStatus()
+      cli.fetchUnit()
+      poll.ticks++
+      // The catalog changes far less often than the daemon's state, so it is
+      // re-read on every other tick rather than every one. This is the layer
+      // that heals a stale "not downloaded" no matter which earlier step failed
+      // to notice, so it must not depend on a download having been observed.
+      if (poll.ticks % 2 === 0) cli.fetchModels()
+    }
+  }
+
+  // ------------------------------------------------------- external edits
+  //
+  // The shell does not call open() again on a summon that finds the panel
+  // already open, so a config change made behind the panel's back used to leave
+  // it rendering a schema that no longer existed: switch engines with `voxtype
+  // config set engine parakeet` while the panel is up and it kept offering the
+  // whisper model list, marked "in use".
+  //
+  // Watching the file itself covers every writer — the CLI, the TUI, the Edit
+  // config button, another shell — and does not care which one it was. Our own
+  // writes trip it too, which costs one redundant read the write path was
+  // already doing.
+  FileView {
+    id: configWatcher
+    path: root.opened && root.view === "settings" && root.configPath !== "" ? root.configPath : ""
+    watchChanges: true
+    printErrors: false
+    // `voxtype config set` writes atomically, so the path is replaced rather
+    // than edited; reload() is what re-arms the watch on the new file.
+    onFileChanged: {
+      root.configChangedAt = Date.now()
+      reload()
+      reloadDebounce.restart()
+    }
+  }
+
+  // A single `config set` can produce more than one change notification, and a
+  // TUI save writes the whole file; coalesce them into one refetch.
+  Timer {
+    id: reloadDebounce
+    interval: 400
+    repeat: false
+    onTriggered: {
+      if (!root.opened) return
+      cli.fetchSchema()
+      cli.fetchModels()
+      cli.fetchOsdStatus()
+      // applySchema compares the refreshed non-History file-layer settings.
+      // A watcher notification alone cannot distinguish a live History save
+      // from an external edit that really requires a restart.
+    }
+  }
+
+  // Two cursors on screen at once would be a lie about where the keys are
+  // going, so the row cursor stands down whenever the search box takes over.
+  Connections {
+    target: sidebar
+    function onSearchActiveChanged() {
+      if (sidebar.searchActive) form.clearHighlight()
+    }
+  }
+
+  // ---------------------------------------------------------------- window
+
+  Component {
+    id: historyHostFactory
+    Item {
+      id: historyHost
+      required property string configPath
+      readonly property alias window: historyWindow
+      VoxtypeCli {
+        id: historyClient
+        manifest: root.manifest
+        historyConfigPath: historyHost.configPath
+      }
+      OmarchyTheme { id: historyTheme }
+      HistoryWindow {
+        id: historyWindow
+        client: historyClient
+        theme: historyTheme
+        visible: root.opened && root.view === "history" && root.activeHistoryHost === historyHost
+        onPasteRequested: root.dismiss()
+        onCloseRequested: root.dismiss()
+        onPasteFailed: root.requestOpen(JSON.stringify({ view: "history", config: historyHost.configPath }))
+        onVisibleChanged: {
+          if (!visible && root.opened && root.view === "history" && root.activeHistoryHost === historyHost)
+            root.dismiss()
+        }
+      }
+    }
+  }
+
+  OmarchyMeetingsHost {
+    id: meetings
+    bin: cli.bin
+    shown: root.opened && root.view === "meetings"
+    // Settings open: a meeting start does not take it over.
+    panelOpen: root.opened && root.view !== "meetings"
+    onOpenRequested: root.requestOpen(JSON.stringify({ view: "meetings" }))
+    onCloseRequested: root.dismiss()
+    // "Change in Settings" on the agent chip: the Meeting section.
+    onSettingsRequested: root.requestOpen(JSON.stringify({ section: "Meeting" }))
+  }
+
+  PanelWindow {
+    id: window
+    visible: root.opened && root.view === "settings"
+    anchors { top: true; bottom: true; left: true; right: true }
+    color: "transparent"
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "voxtype-settings"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
+
+    SettingsCard {
+      id: settingsCard
+      anchors.fill: parent
+      cardWidth: Style.space(900)
+      cardHeight: Style.space(640)
+      keyBlocked: sidebar.searchActive || form.editorActive
+      onDismissed: root.dismiss()
+
+      // j/k and the arrows drive one cursor down the form; Enter and Space act
+      // on the row under it. The card only sees these once the search field has
+      // let go of the keyboard (`keyBlocked` above), which Down out of the
+      // search box is what does.
+      onMoveRequested: function(dx, dy) {
+        if (root.degraded) return
+        if (dy !== 0) form.moveHighlight(dy)
+      }
+      onActivateRequested: {
+        if (!root.degraded) form.activateHighlight()
+      }
+
+      ColumnLayout {
+        anchors.fill: parent
+        spacing: Style.spacing.panelGap
+
+        HeaderBar {
+          Layout.fillWidth: true
+          // Above the rows below it so the badge's evidence panel, which hangs
+          // below the header, paints over the facts line instead of under it.
+          z: 2
+          voxtypeVersion: root.voxtypeVersion
+          daemonVersionLabel: root.daemonVersionLabel
+          daemonVersionDiffers: root.daemonVersionDiffers
+          configPath: root.configPath
+          restarting: cli.restarting
+          accelState: root.accelState
+          accelBackend: root.accelBackend
+          accelEvidence: root.accelEvidence
+          onRestartRequested: cli.restartDaemon()
+          onTuiRequested: root.dismissThen(function() { cli.openTui() })
+          onEditConfigRequested: root.dismissThen(function() {
+            cli.openConfigEditor(root.configPath)
+          })
+          onCloseRequested: root.dismiss()
+        }
+
+        RuntimeFacts {
+          Layout.fillWidth: true
+          visible: !root.degraded
+          engine: root.engine
+          model: root.modelValue
+          daemonState: root.daemonState
+          statusKnown: root.statusKnown
+          unitState: root.unitState
+          mainPid: root.mainPid
+          vramLabel: root.vramLabel
+          vramText: root.vramText
+        }
+
+        // A PanelSeparator binds its own width to its parent, which fights a
+        // layout for control of it; inside a ColumnLayout the rule is a plain
+        // rectangle instead.
+        Rectangle {
+          Layout.fillWidth: true
+          implicitHeight: 1
+          color: Util.alpha(ShellTheme.Color.foreground, 0.12)
+        }
+
+        RestartBanner {
+          objectName: "restartBanner"
+          Layout.fillWidth: true
+          active: root.restartNeeded || root.restartError !== ""
+          restarting: cli.restarting
+          message: root.restartError !== ""
+            ? root.restartError
+            : "Changes take effect after restart."
+          onRestartRequested: cli.restartDaemon()
+        }
+
+        PluginCopyBanner {
+          Layout.fillWidth: true
+          active: root.offerReplaceCopy
+          dismissing: cli.dismissingCopy
+          onReplaceRequested: root.dismissThen(function() { cli.replacePluginCopy() })
+          onNotNowRequested: cli.dismissPluginCopy()
+        }
+
+        CliErrorBanner {
+          Layout.fillWidth: true
+          active: !root.degraded && root.infoErrorText !== ""
+          message: root.infoErrorText
+        }
+
+        // ------------------------------------------------ degraded state
+        //
+        // Everything here depends on `config schema --json`, which older
+        // voxtype builds do not have. Say so, and offer the two things that
+        // fix it.
+        Item {
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          visible: root.degraded
+
+          BorderSurface {
+            anchors.centerIn: parent
+            width: Math.min(parent.width, Style.space(460))
+            implicitHeight: degradedBody.implicitHeight + contentTopInset + contentBottomInset
+            height: implicitHeight
+            color: Util.alpha(ShellTheme.Color.foreground, 0.04)
+            radius: Style.cornerRadius
+            borderSpec: Border.flat(Util.alpha(ShellTheme.Color.urgent, 0.45), Math.max(1, Style.normalBorderWidth))
+            padding: Style.spacing.panelPadding
+
+            Column {
+              id: degradedBody
+              objectName: "degradedState"
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.margins: Style.spacing.panelPadding
+              spacing: Style.spacing.xxl
+
+              Text {
+                objectName: "degradedTitle"
+                width: parent.width
+                text: root.cliMissing !== ""
+                  ? "The Voxtype panel could not run " + root.cliMissing + "."
+                  : "This panel requires voxtype 0.8 or newer."
+                color: ShellTheme.Color.foreground
+                font.family: Style.font.family
+                font.pixelSize: Style.font.title
+                wrapMode: Text.WrapAnywhere
+              }
+
+              Text {
+                objectName: "degradedDetail"
+                width: parent.width
+                text: root.cliMissing === ""
+                  ? "It reads every setting from `voxtype config schema --json`, which earlier builds do not provide."
+                  : root.cliMissingSource !== ""
+                    ? "That path is set in " + root.cliMissingSource + ". Point it at a voxtype binary that exists, or delete the file to use voxtype from PATH."
+                    : "Is voxtype installed? Install it, or make sure voxtype is on PATH."
+                color: Qt.darker(ShellTheme.Color.foreground, 1.5)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+              }
+
+              Text {
+                width: parent.width
+                visible: root.cliMissing === "" && root.schemaError !== ""
+                text: root.schemaError
+                color: ShellTheme.Color.urgent
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+
+              Row {
+                spacing: Style.spacing.controlGap
+
+                Button {
+                  objectName: "installButton"
+                  text: "Install / Update"
+                  iconText: "󰇚"
+                  bordered: true
+                  onClicked: root.dismissThen(function() { cli.runInstaller() })
+                }
+
+                Button {
+                  text: "Open TUI"
+                  iconText: "󰆍"
+                  bordered: true
+                  onClicked: root.dismissThen(function() { cli.openTui() })
+                }
+              }
+            }
+          }
+        }
+
+        // ------------------------------------------------ the settings body
+
+        RowLayout {
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          visible: !root.degraded
+          spacing: Style.spacing.panelGap
+
+          SectionSidebar {
+            id: sidebar
+            Layout.fillHeight: true
+            Layout.preferredWidth: Style.space(180)
+            sections: root.sections
+            activeSection: root.activeSection
+            searching: root.searchText.trim() !== ""
+            onSectionSelected: function(section) {
+              root.activeSection = section
+              root.searchText = ""
+              sidebar.searchField.text = ""
+            }
+            onSearchChanged: function(text) { root.searchText = text }
+            onDismissRequested: root.dismiss()
+
+            // Down out of the search box is how the keyboard gets from typing
+            // to traversing: the field lets go, the card's key catcher takes
+            // over, and the cursor lands on the first row.
+            onTraverseRequested: {
+              root.refocusCard()
+              form.moveHighlight(1)
+            }
+          }
+
+          Rectangle {
+            Layout.fillHeight: true
+            width: 1
+            color: Util.alpha(ShellTheme.Color.foreground, 0.12)
+          }
+
+          SchemaForm {
+            id: form
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            keys: root.keys
+            engine: root.engine
+            catalogEngine: root.catalogEngine
+            catalogLanguage: root.catalogLanguage
+            activeSection: root.activeSection
+            searchText: root.searchText
+            engines: root.engines
+            engineChoices: root.engineChoices
+            engineAvailability: root.engineAvailability
+            modelOptions: root.modelOptions
+            deviceOptions: root.deviceOptions
+            styleOptions: root.styleOptions
+            modelKey: root.modelKey
+            catalogModelKey: root.catalogModelKey
+            modelValue: root.modelValue
+            downloadingModel: cli.downloadEngine === root.catalogEngine ? cli.downloadModel : ""
+            downloadPct: cli.downloadPct
+            downloadFile: cli.downloadFile
+            downloadCancelling: cli.downloadCancelling
+            downloadBusy: cli.downloading
+            downloadErrors: root.downloadErrors
+            replacements: root.replacements
+            errors: root.errors
+            engineError: root.engineError
+            engineErrorIsSwitch: root.engineErrorIsSwitch
+            replacementsError: root.replacementsError
+            replacementsSectionName: root.replacementsSectionName
+            overlayHost: settingsCard.card
+
+            onFocusReturned: root.refocusCard()
+
+            onSetRequested: function(key, value) { root.requestSet(key, value) }
+            onUnsetRequested: function(key) { cli.unsetKey(key) }
+            onEngineChangeRequested: function(name) { if (cli.downloading) return; root.browsingEngine = name; root.engineError = "" }
+            onModelSelectionRequested: function(name, language) {
+              if (root.catalogEngine === "gguf") cli.selectModel("gguf", name, language)
+              else if (root.catalogEngine === root.engine) cli.setKey(root.modelKey, name)
+              // A language hint is GGUF-only in select-model.
+              else if (root.catalogModelKey !== "") cli.selectModel(root.catalogEngine, name, "")
+            }
+            // An engine with no model to pick is switched to by name; its
+            // result lands where every engine write does (engineError).
+            onEngineUseRequested: function(name) { cli.setKey("engine", name) }
+            onDownloadRequested: function(name) {
+              root.startModelDownload(name)
+            }
+            onCancelDownloadRequested: cli.cancelDownload()
+            upgradeStatus: root.upgradeStatus
+            upgradeBusyOfferId: cli.upgradeOfferId
+            upgradeErrors: root.upgradeErrors
+            upgradeDeclining: cli.declining
+            upgradeCleaningUp: cli.cleaningUp
+            upgradeDeclinedHere: root.upgradeDeclinedHere
+            upgradeActionError: root.upgradeActionError
+            onUpgradeAcceptRequested: function(offerId) { root.acceptUpgrade(offerId) }
+            onUpgradeDeclineRequested: { root.upgradeActionError = ""; cli.declineUpgrade() }
+            onUpgradeCleanupRequested: { root.upgradeActionError = ""; cli.cleanupUpgrade() }
+            osdOfferActive: root.offerQuickshellOsd
+            osdConfigured: root.osdStatus ? String(root.osdStatus.configured || "") : ""
+            osdSwitching: cli.osdSwitching
+            osdRestarting: cli.restarting
+            osdDismissing: cli.osdDismissing
+            osdOfferError: root.osdOfferError
+            onOsdSwitchRequested: root.switchToQuickshellOsd()
+            onOsdNotNowRequested: { root.osdOfferError = ""; cli.dismissOsdOffer() }
+            secrets: root.secrets
+            secretStatus: root.secretStatus
+            secretBusyKey: cli.secretBusyKey
+            secretBusyAction: cli.secretBusyAction
+            secretErrors: root.secretErrors
+            secretNotices: root.secretNotices
+            secretSaves: root.secretSaves
+            onSecretSetRequested: function(spec, value) {
+              root.secretErrors = root.withEntry(root.secretErrors, String(spec.key), "")
+              root.secretNotices = root.withEntry(root.secretNotices, String(spec.key), "")
+              cli.setSecret(spec, value)
+            }
+            onSecretClearRequested: function(spec) {
+              root.secretErrors = root.withEntry(root.secretErrors, String(spec.key), "")
+              root.secretNotices = root.withEntry(root.secretNotices, String(spec.key), "")
+              cli.clearSecret(spec)
+            }
+            rowNotes: ({ "osd.style": root.osdStyleHelp })
+            // An empty "Your name" shows the account's full name to type in.
+            rowPlaceholders: ({ "meeting.my_name": root.myNameSuggestion })
+            rowNotices: ({ "osd.style": root.osdStyleNotice })
+            onReplacementSetRequested: function(from, to) { cli.setReplacement(from, to) }
+            onReplacementUnsetRequested: function(from) { cli.unsetReplacement(from) }
+          }
+        }
+      }
+    }
+  }
+}
