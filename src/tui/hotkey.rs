@@ -24,6 +24,7 @@ pub struct HotkeyState {
     pub mode: Mode,
     pub enabled: bool,
     pub cancel_key: Option<String>,
+    pub paste_last_key: Option<String>,
     pub modifier: Option<String>,
     /// Status banner shown after Save / Reset, cleared on the next edit.
     pub feedback: Option<Feedback>,
@@ -62,6 +63,7 @@ pub enum Field {
     Key,
     Mode,
     CancelKey,
+    PasteLastKey,
     Modifier,
 }
 
@@ -71,6 +73,7 @@ impl Field {
         Field::Key,
         Field::Mode,
         Field::CancelKey,
+        Field::PasteLastKey,
         Field::Modifier,
     ];
 }
@@ -91,6 +94,14 @@ const KEY_CHOICES: &[&str] = &[
     "RIGHTALT",
     "RIGHTMETA",
     "CAPSLOCK",
+];
+
+const PASTE_LAST_CHOICES: &[Option<&str>] = &[
+    None,
+    Some("CTRL+ALT+V"),
+    Some("F9"),
+    Some("F10"),
+    Some("SUPER+ALT+V"),
 ];
 
 const CANCEL_CHOICES: &[Option<&str>] = &[
@@ -124,6 +135,7 @@ impl HotkeyState {
             },
             enabled: ed.get_bool("hotkey", "enabled").unwrap_or(true),
             cancel_key: ed.get_string("hotkey", "cancel_key"),
+            paste_last_key: ed.get_string("hotkey", "paste_last_key"),
             modifier: ed.get_string("hotkey", "model_modifier"),
             feedback: None,
             dirty_since_load: false,
@@ -156,6 +168,10 @@ impl HotkeyState {
         match &self.cancel_key {
             Some(k) => ed.set_string("hotkey", "cancel_key", k),
             None => ed.unset("hotkey", "cancel_key"),
+        }
+        match &self.paste_last_key {
+            Some(k) => ed.set_string("hotkey", "paste_last_key", k),
+            None => ed.unset("hotkey", "paste_last_key"),
         }
         match &self.modifier {
             Some(k) => ed.set_string("hotkey", "model_modifier", k),
@@ -214,7 +230,10 @@ impl HotkeyState {
     fn is_text_field(field: Field) -> bool {
         // Free-text on Key / CancelKey / Modifier so users can type custom
         // KEY_* names that aren't in the curated cycle list.
-        matches!(field, Field::Key | Field::CancelKey | Field::Modifier)
+        matches!(
+            field,
+            Field::Key | Field::CancelKey | Field::PasteLastKey | Field::Modifier
+        )
     }
 
     fn start_edit_if_text_field(&mut self) -> bool {
@@ -226,6 +245,7 @@ impl HotkeyState {
         let initial = match self.field {
             Field::Key => self.key.clone(),
             Field::CancelKey => self.cancel_key.clone().unwrap_or_default(),
+            Field::PasteLastKey => self.paste_last_key.clone().unwrap_or_default(),
             Field::Modifier => self.modifier.clone().unwrap_or_default(),
             _ => String::new(),
         };
@@ -244,6 +264,13 @@ impl HotkeyState {
             }
             Field::CancelKey => {
                 self.cancel_key = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_uppercase())
+                };
+            }
+            Field::PasteLastKey => {
+                self.paste_last_key = if trimmed.is_empty() {
                     None
                 } else {
                     Some(trimmed.to_uppercase())
@@ -280,6 +307,10 @@ impl HotkeyState {
             }
             Field::CancelKey => {
                 self.cancel_key = cycle_opt(CANCEL_CHOICES, self.cancel_key.as_deref(), delta);
+            }
+            Field::PasteLastKey => {
+                self.paste_last_key =
+                    cycle_opt(PASTE_LAST_CHOICES, self.paste_last_key.as_deref(), delta);
             }
             Field::Modifier => {
                 self.modifier = cycle_opt(MODIFIER_CHOICES, self.modifier.as_deref(), delta);
@@ -377,6 +408,19 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         )
         .dimmed(greyout),
         FormRowSpec::new(
+            state.field == Field::PasteLastKey,
+            "Paste last dictation",
+            match state.editing.as_ref() {
+                Some(e) if e.field == Field::PasteLastKey => e.input.caret_string(),
+                _ => state
+                    .paste_last_key
+                    .as_deref()
+                    .unwrap_or("(none)")
+                    .to_string(),
+            },
+        )
+        .dimmed(greyout),
+        FormRowSpec::new(
             state.field == Field::Modifier,
             "Modifier (secondary model)",
             match state.editing.as_ref() {
@@ -419,6 +463,7 @@ fn guidance_for_field(state: &HotkeyState) -> Vec<Line<'_>> {
         Field::Key => guidance_key(state),
         Field::Mode => guidance_mode(state),
         Field::CancelKey => guidance_cancel(state),
+        Field::PasteLastKey => guidance_paste_last(state),
         Field::Modifier => guidance_modifier(state),
     }
 }
@@ -438,8 +483,10 @@ fn guidance_enabled<'a>(state: &'a HotkeyState) -> Vec<Line<'a>> {
         Line::from(""),
         Line::from(
             "When enabled, voxtype reads keyboard events directly from \
-             /dev/input/event* (your user must be in the `input` group). It \
-             owns the chosen PTT key globally — no compositor binding needed.",
+             /dev/input/event* (this needs the `input` group, which lets \
+             every program read your keystrokes; prefer a compositor \
+             binding). It owns the chosen PTT key globally, so no compositor \
+             binding is needed.",
         ),
         Line::from(""),
         Line::from(
@@ -486,27 +533,7 @@ fn guidance_enabled<'a>(state: &'a HotkeyState) -> Vec<Line<'a>> {
         lines.push(Line::from(""));
     }
 
-    // Streaming dictation requires toggle activation; if the user has it
-    // enabled, suppress PTT-pair suggestions in favor of a toggle binding.
-    // Covers all streaming-capable backends (Parakeet, Soniox, future).
-    let streaming = {
-        let ed = ConfigEditor::load().ok();
-        let engine = ed
-            .as_ref()
-            .and_then(|e| e.get_string("", "engine"))
-            .unwrap_or_else(|| "whisper".to_string());
-        match engine.as_str() {
-            "parakeet" => ed
-                .as_ref()
-                .and_then(|e| e.get_bool("parakeet", "streaming"))
-                .unwrap_or(false),
-            "soniox" => ed
-                .as_ref()
-                .and_then(|e| e.get_bool("soniox", "streaming"))
-                .unwrap_or(true),
-            _ => false,
-        }
-    };
+    let streaming = streaming_requires_toggle(ConfigEditor::load().ok().as_ref());
     let suggestions = compositor_bindings::suggest_missing(&bindings, streaming);
     if !suggestions.is_empty() {
         let comp = compositor_bindings::dominant_compositor(&bindings);
@@ -603,6 +630,28 @@ fn guidance_mode<'a>(state: &'a HotkeyState) -> Vec<Line<'a>> {
         )));
     }
     lines
+}
+
+fn guidance_paste_last<'a>(_state: &'a HotkeyState) -> Vec<Line<'a>> {
+    vec![
+        heading("Paste last dictation"),
+        Line::from(""),
+        Line::from(
+            "Sends your last dictation again, into whatever window has focus. \
+             For when the text went to the wrong window, or you need it twice.",
+        ),
+        Line::from(""),
+        Line::from(
+            "A key, or modifiers and a key joined with +. CTRL+ALT+V is the \
+             combination other dictation tools use. CTRL, ALT, SHIFT and SUPER \
+             match either side of the keyboard.",
+        ),
+        Line::from(""),
+        Line::from(
+            "The text comes from history, so history has to be on. The focused \
+             app also sees the keys you press, so pick a combination it ignores.",
+        ),
+    ]
 }
 
 fn guidance_cancel<'a>(state: &'a HotkeyState) -> Vec<Line<'a>> {
@@ -731,5 +780,74 @@ fn handle_edit_key(state: &mut HotkeyState, key: KeyEvent) -> Action {
             state.editing = None;
             Action::None
         }
+    }
+}
+
+/// Whether the configured engine streams output that types while recording,
+/// so only a toggle binding works: suggest that instead of a press/release
+/// pair. The answer is the daemon's [`Config::streaming_active`], the check
+/// that promotes push-to-talk to toggle at startup, asked of the config the
+/// daemon would build from the file ([`ConfigEditor::daemon_config`]), so
+/// buffered streaming output and engines that record in batch keep the
+/// press/release pair.
+///
+/// [`Config::streaming_active`]: crate::config::Config::streaming_active
+fn streaming_requires_toggle(ed: Option<&ConfigEditor>) -> bool {
+    ed.and_then(ConfigEditor::daemon_config)
+        .is_some_and(|config| config.streaming_active())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn requires_toggle(source: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, source).unwrap();
+        let ed = ConfigEditor::load_from_path(path).unwrap();
+        streaming_requires_toggle(Some(&ed))
+    }
+
+    /// Streaming that types while the key is held needs a toggle binding.
+    /// Buffered streaming output types nothing until the stop, so the
+    /// press/release pair works. The answer is the daemon's
+    /// (`Config::streaming_active`): local Whisper streams, remote Whisper
+    /// and the Soniox async API record in batch.
+    #[test]
+    fn only_typing_streaming_needs_a_toggle_binding() {
+        let soniox = "engine = \"soniox\"\n[soniox]\nstreaming = true\n";
+        let cases = [
+            (String::new(), false),
+            (soniox.to_string(), true),
+            (
+                format!("{soniox}\n[output]\nstreaming_commit = \"on_stop\"\n"),
+                false,
+            ),
+            ("[whisper]\nstreaming = true\n".to_string(), true),
+            (
+                "[whisper]\nstreaming = true\nmode = \"remote\"\n".to_string(),
+                false,
+            ),
+            (
+                "engine = \"soniox\"\n[soniox]\nasync_api = true\n".to_string(),
+                false,
+            ),
+            // The daemon fills a missing [soniox] table with its defaults
+            // (streaming on), as every Soniox daemon that starts has one.
+            ("engine = \"soniox\"\n".to_string(), true),
+            ("engine = \"deepgram\"\n".to_string(), true),
+            (
+                "engine = \"deepgram\"\n[deepgram]\nstreaming = false\n".to_string(),
+                false,
+            ),
+            (
+                "engine = \"deepgram\"\n[output]\nstreaming_commit = \"on_stop\"\n".to_string(),
+                false,
+            ),
+        ];
+        let got: Vec<bool> = cases.iter().map(|(src, _)| requires_toggle(src)).collect();
+        let want: Vec<bool> = cases.iter().map(|(_, want)| *want).collect();
+        assert_eq!(got, want);
     }
 }

@@ -15,6 +15,18 @@
 //       }
 //   }
 //
+// The component also exposes `osdSuppressed`, set while the daemon is
+// running a recording started with `voxtype record start --no-osd`. OSD
+// surfaces should stay hidden while it is true; the daemon state itself is
+// still reported truthfully, because Waybar and every other status consumer
+// depends on it.
+//
+// `session` and `outcome` mirror the daemon's recording.json and
+// outcome.json (see src/osd/session.rs): the recording in flight (wall
+// clock start, max_duration_secs, engine, model), or null when idle; and
+// how the last session ended, or null before the first one. Both stay
+// null against a daemon too old to write them.
+//
 // The component exposes `state` as a bindable property so consumers
 // don't have to listen for the signal:
 //
@@ -54,6 +66,34 @@ QtObject {
     /// changes; consumers read the current value off the property.
     property string state: "idle"
 
+    /// Sibling marker written by the daemon while a `--no-osd` recording is
+    /// in flight. True means "do not draw the OSD for this one".
+    property string osdSuppressedPath: {
+        const base = root.statePath;
+        const cut = base.lastIndexOf("/");
+        return (cut > 0 ? base.substring(0, cut) : base) + "/osd_suppressed";
+    }
+
+    /// True while the in-flight recording asked for the OSD to stay hidden.
+    property bool osdSuppressed: false
+
+    readonly property string _runtimeDir: {
+        const cut = root.statePath.lastIndexOf("/");
+        return cut > 0 ? root.statePath.substring(0, cut) : root.statePath;
+    }
+
+    property var session: null
+    property var outcome: null
+
+    function _parse(view) {
+        try {
+            const value = JSON.parse(view.text() || "null");
+            return value && typeof value === "object" ? value : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
     // FileView re-reads on file changes when watchChanges is true. We
     // update the `state` property inside onLoaded; QML's property change
     // signal fires automatically for binding-based and imperative
@@ -64,8 +104,12 @@ QtObject {
         printErrors: false
 
         onLoaded: {
-            const next = (text() || "idle").trim();
-            if (next !== root.state) {
+            // The daemon rewrites the file in place (truncate, then
+            // write), so a read can land in between and see nothing.
+            // Keep the current state rather than flashing to idle; a
+            // removed file still resets through onLoadFailed.
+            const next = (text() || "").trim();
+            if (next.length > 0 && next !== root.state) {
                 root.state = next;
             }
         }
@@ -76,6 +120,47 @@ QtObject {
             }
         }
 
+        onFileChanged: reload()
+    }
+
+    // The marker is created and removed rather than rewritten, so both the
+    // load and the failure path carry meaning: present means suppress, absent
+    // (the common case) means draw normally.
+    property FileView _osdSuppressedView: FileView {
+        path: root.osdSuppressedPath
+        watchChanges: true
+        printErrors: false
+
+        onLoaded: {
+            if (!root.osdSuppressed) {
+                root.osdSuppressed = true;
+            }
+        }
+
+        onLoadFailed: {
+            if (root.osdSuppressed) {
+                root.osdSuppressed = false;
+            }
+        }
+
+        onFileChanged: reload()
+    }
+
+    property FileView _sessionView: FileView {
+        path: root._runtimeDir + "/recording.json"
+        watchChanges: true
+        printErrors: false
+        onLoaded: root.session = root._parse(this)
+        onLoadFailed: root.session = null
+        onFileChanged: reload()
+    }
+
+    property FileView _outcomeView: FileView {
+        path: root._runtimeDir + "/outcome.json"
+        watchChanges: true
+        printErrors: false
+        onLoaded: root.outcome = root._parse(this)
+        onLoadFailed: root.outcome = null
         onFileChanged: reload()
     }
 }

@@ -3,22 +3,30 @@
 use serde::{Deserialize, Serialize};
 
 mod cohere;
+mod deepgram;
 mod dolphin;
+mod gguf;
 mod moonshine;
 mod omnilingual;
+mod openvino;
 mod paraformer;
 mod parakeet;
 mod sensevoice;
 mod soniox;
 
 pub use cohere::CohereConfig;
+pub use deepgram::{
+    DeepgramConfig, DEEPGRAM_API_KEY_ENV_VARS, DEEPGRAM_DEFAULT_LANGUAGE, DEEPGRAM_DEFAULT_MODEL,
+};
 pub use dolphin::DolphinConfig;
+pub use gguf::GgufConfig;
 pub use moonshine::MoonshineConfig;
 pub use omnilingual::OmnilingualConfig;
+pub use openvino::{driver_packages as openvino_driver_packages, OpenVinoConfig};
 pub use paraformer::ParaformerConfig;
 pub use parakeet::{ParakeetConfig, ParakeetModelType};
 pub use sensevoice::SenseVoiceConfig;
-pub use soniox::SonioxConfig;
+pub use soniox::{SonioxConfig, SONIOX_REGIONS};
 
 /// Transcription engine selection (which ASR technology to use)
 #[derive(
@@ -41,8 +49,9 @@ pub enum TranscriptionEngine {
     /// Use Whisper (whisper.cpp via whisper-rs)
     #[default]
     Whisper,
-    /// Use Parakeet (NVIDIA's FastConformer via ONNX Runtime)
-    /// Requires: cargo build --features parakeet
+    /// Use Parakeet (NVIDIA's FastConformer) through ONNX Runtime or
+    /// transcribe.cpp GGUF.
+    /// Requires `parakeet` for ONNX or `parakeet-gguf` for GGUF.
     Parakeet,
     /// Use Moonshine (encoder-decoder ASR via ONNX Runtime)
     /// Requires: cargo build --features moonshine
@@ -59,13 +68,18 @@ pub enum TranscriptionEngine {
     /// Use Omnilingual (FunASR 50+ language CTC encoder via ONNX Runtime)
     /// Requires: cargo build --features omnilingual
     Omnilingual,
-    /// Use Cohere Transcribe (encoder-decoder via ONNX Runtime, Whisper-style
-    /// task tokens). Top of the Open ASR Leaderboard.
-    /// Requires: cargo build --features cohere
+    /// Use Cohere Transcribe through ONNX Runtime or transcribe.cpp GGUF.
+    /// Requires `cohere` for ONNX or `cohere-gguf` for GGUF.
     Cohere,
+    /// Shared offline transcribe.cpp runtime for curated GGUF families.
+    Gguf,
+    /// Use OpenVINO Whisper (Intel NPU/CPU/GPU via OpenVINO Runtime).
+    /// Requires: cargo build --features openvino-whisper
+    OpenVino,
     /// Use Soniox (cloud streaming WebSocket STT).
-    /// Requires: cargo build --features soniox
     Soniox,
+    /// Use Deepgram's cloud speech-to-text API, streaming or pre-recorded.
+    Deepgram,
 }
 
 impl TranscriptionEngine {
@@ -77,6 +91,36 @@ impl TranscriptionEngine {
     /// rather than the less-obvious `(*engine).into()`.
     pub fn name(self) -> &'static str {
         self.into()
+    }
+
+    /// Comma-separated list of every variant's canonical name. Cached behind
+    /// a `OnceLock` so callers get a `&'static str` without rebuilding it
+    /// each time. Use this in any user-facing string that lists engines so
+    /// a new variant added to the enum automatically appears everywhere
+    /// without a manual table to keep in sync.
+    ///
+    /// The `crate::cli::ENGINE_NAMES_CSV` constant intentionally duplicates
+    /// this value as a string literal because `build.rs` includes the CLI
+    /// module via `#[path]` and cannot reach into `crate::config`; a test
+    /// pins that constant against this method's output.
+    /// Every variant's canonical name, in declaration order. Cached like
+    /// [`Self::names_csv`] so callers can hold a `&'static [&'static str]`
+    /// instead of re-iterating the enum.
+    pub fn names() -> &'static [&'static str] {
+        use strum::IntoEnumIterator;
+        static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        NAMES.get_or_init(|| Self::iter().map(Self::name).collect())
+    }
+
+    pub fn names_csv() -> &'static str {
+        use strum::IntoEnumIterator;
+        static NAMES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        NAMES.get_or_init(|| {
+            Self::iter()
+                .map(|e| e.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
     }
 }
 
@@ -184,5 +228,30 @@ mod tests {
 
         let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.engine, TranscriptionEngine::Whisper);
+    }
+
+    #[test]
+    fn explicit_generic_gguf_config_parses_without_changing_legacy_default() {
+        let legacy: Config = toml::from_str("[whisper]\nmodel = \"base.en\"\n").unwrap();
+        assert_eq!(legacy.engine, TranscriptionEngine::Whisper);
+        assert!(legacy.gguf.is_none());
+
+        let config: Config = toml::from_str(
+            r#"
+engine = "gguf"
+[gguf]
+model = "/models/Qwen3-ASR-0.6B-Q8_0.gguf"
+architecture = "qwen3_asr"
+language = "auto"
+gguf_backend = "vulkan"
+streaming = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.engine, TranscriptionEngine::Gguf);
+        let gguf = config.gguf.unwrap();
+        assert_eq!(gguf.architecture, "qwen3_asr");
+        assert_eq!(gguf.language, "auto");
+        assert!(!gguf.streaming);
     }
 }

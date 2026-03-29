@@ -68,6 +68,21 @@ pub struct WhisperConfig {
     #[serde(default)]
     pub gpu_device: Option<i32>,
 
+    /// Seconds to wait at startup for a GPU render node to appear before
+    /// loading the model anyway (default: 5).
+    ///
+    /// whisper.cpp/ggml registers its compute backends once, at first model
+    /// load. A daemon started during login can beat the graphics driver to
+    /// the punch: no Vulkan device is enumerable yet, the model loads on CPU,
+    /// and it stays there for the life of the process even though the GPU
+    /// works a second later. Recovery requires a restart, and nothing tells
+    /// the user (#611).
+    ///
+    /// The wait is only spent when no render node is present, so a machine
+    /// whose GPU is already up pays nothing. Set to 0 to disable.
+    #[serde(default = "default_gpu_wait_secs")]
+    pub gpu_wait_secs: u64,
+
     /// Enable flash attention for GPU inference (default: false)
     /// Reduces memory bandwidth pressure in the attention layers.
     /// Requires a compatible GPU backend (CUDA or Vulkan).
@@ -92,10 +107,75 @@ pub struct WhisperConfig {
     #[serde(default = "default_eager_chunk_secs")]
     pub eager_chunk_secs: f32,
 
-    /// Overlap between adjacent chunks in seconds for eager processing
-    /// Overlap helps catch words at chunk boundaries
+    /// No longer used: eager chunks are cut at the quietest point near the
+    /// chunk length and never overlap. Kept so existing configs still parse.
     #[serde(default = "default_eager_overlap_secs")]
     pub eager_overlap_secs: f32,
+
+    // --- Sliding-window streaming settings ---
+    /// Enable live streaming transcription (sliding-window re-transcription,
+    /// ported from nova-npu). When true, text lands at the cursor incrementally
+    /// as you speak (via the streaming pipeline) instead of only after the
+    /// hotkey is released. Only applies to `mode = "local"`.
+    #[serde(default)]
+    pub streaming: bool,
+
+    /// DEPRECATED: use the shared `[streaming] interval_secs` instead. Kept
+    /// for backward compatibility and used only as a fallback when
+    /// config.toml has no `[streaming]` section — see
+    /// `StreamingConfig::resolve`.
+    ///
+    /// Seconds between re-transcriptions of the rolling buffer.
+    /// Lower = more responsive partials, higher CPU/NPU cost.
+    #[serde(default = "default_streaming_interval_secs")]
+    pub streaming_interval_secs: f32,
+
+    /// DEPRECATED: use the shared `[streaming] max_buffer_secs` instead.
+    /// See `streaming_interval_secs`.
+    ///
+    /// Maximum buffered audio (seconds) before the window slides (drops old
+    /// samples to respect the Whisper context limit).
+    #[serde(default = "default_streaming_max_buffer_secs")]
+    pub streaming_max_buffer_secs: f32,
+
+    /// DEPRECATED: use the shared `[streaming] min_speech_rms` instead.
+    /// See `streaming_interval_secs`.
+    ///
+    /// Skip transcription while whole-buffer RMS is below this.
+    #[serde(default = "default_streaming_min_speech_rms")]
+    pub streaming_min_speech_rms: f32,
+
+    /// DEPRECATED: use the shared `[streaming] min_audio_secs` instead.
+    /// See `streaming_interval_secs`.
+    ///
+    /// Minimum buffered audio (seconds) before the first partial is attempted.
+    #[serde(default = "default_streaming_min_audio_secs")]
+    pub streaming_min_audio_secs: f32,
+
+    /// DEPRECATED: use the shared `[streaming] partial_min_words` instead.
+    /// See `streaming_interval_secs`.
+    ///
+    /// Minimum number of new stable words before a delta is committed/typed.
+    #[serde(default = "default_streaming_partial_min_words")]
+    pub streaming_partial_min_words: usize,
+
+    /// DEPRECATED: use the shared `[streaming] type_partials` instead. See
+    /// `streaming_interval_secs`.
+    ///
+    /// Type committed deltas live at the cursor (`true`) or only commit whole
+    /// segments at once (`false`). Live typing is the faithful nova behavior.
+    #[serde(default = "default_streaming_type_partials")]
+    pub streaming_type_partials: bool,
+
+    /// DEPRECATED: use the shared `[streaming] revision_mode` instead. See
+    /// `streaming_interval_secs`.
+    ///
+    /// Experimental: type the current best-guess tail immediately and
+    /// correct it later via backspace + retype if a later tick disagrees,
+    /// instead of withholding it until two consecutive ticks agree. See
+    /// `transcribe::sliding_window`'s "Revision mode" doc section.
+    #[serde(default)]
+    pub streaming_revision_mode: bool,
 
     /// Initial prompt to provide context for transcription
     /// Use this to hint at terminology, proper nouns, or formatting conventions.
@@ -144,6 +224,15 @@ pub struct WhisperConfig {
     #[serde(default)]
     pub remote_timeout_secs: Option<u64>,
 
+    /// Send an explicit `language=auto` field when language = "auto" (default: false)
+    /// OpenAI-compatible endpoints treat a missing language field as auto-detect
+    /// (and reject non-ISO-639-1 values like "auto"), but whisper.cpp's server
+    /// falls back to its own `-l` setting (default "en") when the field is
+    /// missing, silently ignoring voxtype's auto-detect configuration.
+    /// Enable this when using a whisper.cpp server so "auto" is sent explicitly.
+    #[serde(default)]
+    pub remote_send_auto_language: bool,
+
     // --- CLI backend settings ---
     /// Path to whisper-cli binary (optional, searches PATH if not set)
     /// Used when mode = "cli"
@@ -152,31 +241,30 @@ pub struct WhisperConfig {
 }
 
 impl WhisperConfig {
-    /// Get the effective execution mode, preferring `mode` over deprecated `backend`
+    /// The execution mode, preferring `mode` over the deprecated `backend`,
+    /// without the deprecation warning [`Self::effective_mode`] logs. For
+    /// code that asks repeatedly, such as a TUI frame.
+    pub(crate) fn configured_mode(&self) -> WhisperMode {
+        self.mode.or(self.backend).unwrap_or_default()
+    }
+
+    /// Get the effective execution mode, preferring `mode` over deprecated
+    /// `backend`, and warn when only the deprecated `backend` is set.
     pub fn effective_mode(&self) -> WhisperMode {
-        // Prefer `mode` if set
-        if let Some(mode) = self.mode {
-            return mode;
-        }
-        // Fall back to deprecated `backend` with warning
-        if let Some(backend) = self.backend {
+        if let (None, Some(backend)) = (self.mode, self.backend) {
+            let name = match backend {
+                WhisperMode::Local => "local",
+                WhisperMode::Remote => "remote",
+                WhisperMode::Cli => "cli",
+            };
             tracing::warn!("DEPRECATED: [whisper] backend is deprecated, use 'mode' instead");
             tracing::warn!(
                 "  Change 'backend = \"{}\"' to 'mode = \"{}\"' in config.toml",
-                match backend {
-                    WhisperMode::Local => "local",
-                    WhisperMode::Remote => "remote",
-                    WhisperMode::Cli => "cli",
-                },
-                match backend {
-                    WhisperMode::Local => "local",
-                    WhisperMode::Remote => "remote",
-                    WhisperMode::Cli => "cli",
-                }
+                name,
+                name
             );
-            return backend;
         }
-        WhisperMode::default()
+        self.configured_mode()
     }
 }
 
@@ -192,11 +280,20 @@ impl Default for WhisperConfig {
             on_demand_loading: default_on_demand_loading(),
             gpu_isolation: false,
             gpu_device: None,
+            gpu_wait_secs: default_gpu_wait_secs(),
             flash_attention: false,
             context_window_optimization: default_context_window_optimization(),
             eager_processing: false,
             eager_chunk_secs: default_eager_chunk_secs(),
             eager_overlap_secs: default_eager_overlap_secs(),
+            streaming: false,
+            streaming_interval_secs: default_streaming_interval_secs(),
+            streaming_max_buffer_secs: default_streaming_max_buffer_secs(),
+            streaming_min_speech_rms: default_streaming_min_speech_rms(),
+            streaming_min_audio_secs: default_streaming_min_audio_secs(),
+            streaming_partial_min_words: default_streaming_partial_min_words(),
+            streaming_type_partials: default_streaming_type_partials(),
+            streaming_revision_mode: false,
             initial_prompt: None,
             secondary_model: None,
             available_models: vec![],
@@ -206,9 +303,17 @@ impl Default for WhisperConfig {
             remote_model: None,
             remote_api_key: None,
             remote_timeout_secs: None,
+            remote_send_auto_language: false,
             whisper_cli_path: None,
         }
     }
+}
+
+/// Five seconds covers the driver-bind race reported in #611 (about one
+/// second on the reporter's machine) without making a genuinely GPU-less
+/// system wait long. Only spent when no render node exists.
+fn default_gpu_wait_secs() -> u64 {
+    5
 }
 
 fn default_context_window_optimization() -> bool {
@@ -229,6 +334,30 @@ fn default_eager_chunk_secs() -> f32 {
 
 fn default_eager_overlap_secs() -> f32 {
     0.5
+}
+
+fn default_streaming_interval_secs() -> f32 {
+    0.8
+}
+
+fn default_streaming_max_buffer_secs() -> f32 {
+    29.0
+}
+
+fn default_streaming_min_speech_rms() -> f32 {
+    0.005
+}
+
+fn default_streaming_min_audio_secs() -> f32 {
+    1.0
+}
+
+fn default_streaming_partial_min_words() -> usize {
+    1
+}
+
+fn default_streaming_type_partials() -> bool {
+    true
 }
 
 fn default_whisper_model() -> String {

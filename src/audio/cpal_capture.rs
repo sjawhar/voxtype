@@ -9,9 +9,14 @@
 use super::AudioCapture;
 use crate::config::AudioConfig;
 use crate::error::AudioError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tokio::sync::{mpsc, oneshot};
+
+/// How long `start()` waits for the capture thread to confirm the stream is
+/// running before returning anyway.
+const STREAM_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Commands sent to the audio capture thread
 enum CaptureCommand {
@@ -24,9 +29,11 @@ enum CaptureCommand {
 struct StreamBuildParams {
     samples: Arc<Mutex<Vec<f32>>>,
     tx: mpsc::Sender<Vec<f32>>,
-    source_rate: u32,
-    target_rate: u32,
     source_channels: usize,
+    /// Shared with the capture thread so the tail can be flushed on stop.
+    /// The resampler lags its input by a chunk, so without this the last
+    /// ~21ms of every recording stays stuck in the delay line (#641).
+    resampler: Arc<Mutex<Option<super::resampler::StreamResampler>>>,
 }
 
 /// cpal-based audio capture implementation
@@ -151,23 +158,31 @@ impl AudioCapture for CpalCapture {
     async fn start(&mut self) -> Result<mpsc::Receiver<Vec<f32>>, AudioError> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-        // Get the device info before spawning the thread
-        let host = cpal::default_host();
-
-        let device = if self.config.device == "default" {
-            host.default_input_device()
-                .ok_or_else(|| AudioError::DeviceNotFound("default".to_string()))?
-        } else {
-            find_audio_device(&host, &self.config.device)?
+        // Find the device and its config before spawning the capture
+        // thread. ALSA blocks forever here when a sound server's socket
+        // exists but nothing answers, and this runs on the daemon's event
+        // loop, so it gets a deadline and a thread of its own.
+        let wanted = self.config.device.clone();
+        let lookup = move || -> Result<(cpal::Device, cpal::SupportedStreamConfig), AudioError> {
+            let host = cpal::default_host();
+            let device = if wanted == "default" {
+                host.default_input_device()
+                    .ok_or_else(|| AudioError::DeviceNotFound("default".to_string()))?
+            } else {
+                find_audio_device(&host, &wanted)?
+            };
+            let config = device
+                .default_input_config()
+                .map_err(|e| AudioError::Connection(e.to_string()))?;
+            Ok((device, config))
         };
+        let timeout = super::devices::SOUND_SERVER_TIMEOUT;
+        let (device, supported_config) = super::devices::bounded_async(timeout, lookup)
+            .await
+            .ok_or(AudioError::NoSoundServer(timeout.as_secs()))??;
 
         let device_name = device.name().unwrap_or_else(|_| "unknown".to_string());
         tracing::info!("Using audio device: {}", device_name);
-
-        // Get supported config
-        let supported_config = device
-            .default_input_config()
-            .map_err(|e| AudioError::Connection(e.to_string()))?;
 
         let source_sample_rate = supported_config.sample_rate().0;
         let source_channels = supported_config.channels() as usize;
@@ -184,6 +199,10 @@ impl AudioCapture for CpalCapture {
         // Create channels
         let (chunk_tx, chunk_rx) = mpsc::channel(64);
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<CaptureCommand>();
+        // The stream is built on the capture thread. Its outcome comes back
+        // here so a device that refuses to open fails `start()` instead of
+        // handing back a receiver that never yields a sample.
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
 
         // Shared state
         let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
@@ -198,15 +217,46 @@ impl AudioCapture for CpalCapture {
                 buffer_size: cpal::BufferSize::Default,
             };
 
-            let err_fn = |err| tracing::error!("Audio stream error: {}", err);
+            // A stream error is terminal for that stream: cpal will deliver no
+            // further callbacks. Logging alone left capture silently dead
+            // until the daemon restarted, which is what a USB or Bluetooth
+            // microphone disconnect looks like in practice (#642).
+            //
+            // The flag is read by `is_stream_dead` so `start()` can rebuild
+            // rather than hand back a stream that will never produce a sample.
+            let stream_dead = Arc::new(AtomicBool::new(false));
+            let stream_dead_for_cb = stream_dead.clone();
+            let device_label = device_name.clone();
+            let err_fn = move |err| {
+                tracing::error!("Audio stream error, capture is now dead: {}", err);
+                stream_dead_for_cb.store(true, Ordering::SeqCst);
+            };
+
+            // One resampler for the life of the stream, shared with the stop
+            // path so its delay line can be drained.
+            let resampler: Arc<Mutex<Option<super::resampler::StreamResampler>>> =
+                Arc::new(Mutex::new(if source_sample_rate == target_sample_rate {
+                    None
+                } else {
+                    match super::resampler::StreamResampler::new(
+                        source_sample_rate,
+                        target_sample_rate,
+                    ) {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            tracing::error!("{e}; capture will run without rate conversion");
+                            None
+                        }
+                    }
+                }));
+            let resampler_for_stop = resampler.clone();
 
             // Create the input stream based on sample format
             let make_params = || StreamBuildParams {
                 samples: samples_clone.clone(),
                 tx: chunk_tx.clone(),
-                source_rate: source_sample_rate,
-                target_rate: target_sample_rate,
                 source_channels,
+                resampler: resampler.clone(),
             };
 
             let stream_result = match sample_format {
@@ -220,7 +270,7 @@ impl AudioCapture for CpalCapture {
                     build_stream::<u16>(&device, &stream_config, make_params(), err_fn)
                 }
                 format => {
-                    tracing::error!("Unsupported sample format: {:?}", format);
+                    let _ = ready_tx.send(Err(format!("unsupported sample format {format:?}")));
                     return;
                 }
             };
@@ -228,15 +278,16 @@ impl AudioCapture for CpalCapture {
             let stream = match stream_result {
                 Ok(s) => s,
                 Err(e) => {
-                    tracing::error!("Failed to build audio stream: {}", e);
+                    let _ = ready_tx.send(Err(format!("could not open the input stream: {e}")));
                     return;
                 }
             };
 
             if let Err(e) = stream.play() {
-                tracing::error!("Failed to start audio stream: {}", e);
+                let _ = ready_tx.send(Err(format!("could not start the input stream: {e}")));
                 return;
             }
+            let _ = ready_tx.send(Ok(()));
 
             tracing::debug!("Audio capture thread started");
 
@@ -244,13 +295,50 @@ impl AudioCapture for CpalCapture {
             loop {
                 match cmd_rx.recv() {
                     Ok(CaptureCommand::Stop(response_tx)) => {
-                        // Stop the stream (drop it)
+                        // Pause before dropping. On macOS, cpal 0.15 keeps a
+                        // clone of a non-default device's stream inside its
+                        // own disconnect listener, so dropping it alone never
+                        // stops the AudioUnit: the callback keeps appending to
+                        // `samples` after every recording and the daemon grows
+                        // without bound.
+                        let _ = stream.pause();
                         drop(stream);
 
-                        // Get collected samples
+                        // A stream error is terminal: cpal stops delivering
+                        // callbacks, so whatever was captured before the error
+                        // is all there is. Saying so beats handing back a
+                        // truncated recording as though it were complete
+                        // (#642).
+                        if stream_dead.load(Ordering::SeqCst) {
+                            tracing::error!(
+                                "Audio device '{}' failed during this recording; \
+                                 the transcript will be short or empty. \
+                                 Reconnect the device and record again.",
+                                device_label
+                            );
+                        }
+
+                        // Drain whatever the resampler still holds. Its delay
+                        // line is a chunk deep, so skipping this drops the end
+                        // of every recording.
+                        if let Ok(mut guard) = resampler_for_stop.lock() {
+                            if let Some(r) = guard.as_mut() {
+                                let tail = r.flush();
+                                if !tail.is_empty() {
+                                    if let Ok(mut s) = samples_clone.lock() {
+                                        s.extend_from_slice(&tail);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Hand over the collected samples. Taken, not cloned:
+                        // the capture is ending, a 30-minute recording is over
+                        // 100 MB, and on macOS a leaked stream closure can
+                        // still hold this buffer, so leave it empty.
                         let collected = {
-                            let guard = samples_clone.lock().unwrap();
-                            guard.clone()
+                            let mut guard = samples_clone.lock().unwrap();
+                            std::mem::take(&mut *guard)
                         };
 
                         // Send samples back
@@ -266,8 +354,10 @@ impl AudioCapture for CpalCapture {
                         let _ = response_tx.send(samples);
                     }
                     Err(_) => {
-                        // Channel closed, exit thread
+                        // Channel closed, exit thread. Pause for the same
+                        // reason as Stop: drop alone may not stop the unit.
                         tracing::debug!("Command channel closed");
+                        let _ = stream.pause();
                         break;
                     }
                 }
@@ -275,6 +365,26 @@ impl AudioCapture for CpalCapture {
 
             tracing::debug!("Audio capture thread stopped");
         });
+
+        match tokio::time::timeout(STREAM_READY_TIMEOUT, ready_rx).await {
+            Ok(Ok(Err(message))) => {
+                let _ = thread_handle.join();
+                return Err(AudioError::StreamError(message));
+            }
+            Ok(Err(_)) => {
+                let _ = thread_handle.join();
+                return Err(AudioError::StreamError(
+                    "the capture thread exited before the stream started".to_string(),
+                ));
+            }
+            // A slow backend keeps the old behaviour: carry on and let the
+            // stream deliver samples when it comes up.
+            Err(_) => tracing::warn!(
+                "Audio stream not confirmed after {:?}; continuing",
+                STREAM_READY_TIMEOUT
+            ),
+            Ok(Ok(Ok(()))) => {}
+        }
 
         self.cmd_tx = Some(cmd_tx);
         self.thread_handle = Some(thread_handle);
@@ -361,9 +471,9 @@ where
     let StreamBuildParams {
         samples,
         tx,
-        source_rate,
-        target_rate,
         source_channels,
+        resampler,
+        ..
     } = params;
 
     let stream = device
@@ -382,11 +492,16 @@ where
                     })
                     .collect();
 
-                // Resample if needed
-                let resampled = if source_rate != target_rate {
-                    resample(&mono_f32, source_rate, target_rate)
-                } else {
-                    mono_f32
+                // Resample if needed. The resampler is stateful and lives as
+                // long as the stream: converting each callback independently
+                // reset the read position ~100 times a second and produced a
+                // discontinuity at every chunk boundary (#641).
+                let resampled = match resampler.lock() {
+                    Ok(mut r) => match r.as_mut() {
+                        Some(r) => r.push(&mono_f32),
+                        None => mono_f32,
+                    },
+                    Err(_) => mono_f32,
                 };
 
                 // Store samples
@@ -405,65 +520,44 @@ where
     Ok(stream)
 }
 
-/// Linear interpolation resampling
-/// For better quality, consider using the `rubato` crate
-fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if from_rate == to_rate || samples.is_empty() {
-        return samples.to_vec();
-    }
-
-    let ratio = to_rate as f64 / from_rate as f64;
-    let new_len = (samples.len() as f64 * ratio).ceil() as usize;
-    let mut output = Vec::with_capacity(new_len);
-
-    for i in 0..new_len {
-        let src_idx = i as f64 / ratio;
-        let idx = src_idx.floor() as usize;
-        let frac = (src_idx - idx as f64) as f32;
-
-        let sample = if idx + 1 < samples.len() {
-            samples[idx] * (1.0 - frac) + samples[idx + 1] * frac
-        } else {
-            samples.get(idx).copied().unwrap_or(0.0)
-        };
-
-        output.push(sample);
-    }
-
-    output
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::resampler::resample_buffer;
+
+    // These moved off the removed linear-interpolation `resample()` and onto
+    // the band-limited path (#641). They cover very short inputs, which is a
+    // real case: a recording shorter than one FFT chunk still has to come out
+    // the other side.
 
     #[test]
     fn test_resample_same_rate() {
         let samples = vec![1.0, 2.0, 3.0, 4.0];
-        let result = resample(&samples, 16000, 16000);
+        let result = resample_buffer(&samples, 16000, 16000);
         assert_eq!(result, samples);
     }
 
     #[test]
     fn test_resample_downsample() {
         let samples = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let result = resample(&samples, 48000, 16000);
-        // 48000 -> 16000 is 3:1 ratio, so 8 samples -> ~3 samples
-        assert!(result.len() >= 2 && result.len() <= 4);
+        let result = resample_buffer(&samples, 48000, 16000);
+        // 48000 -> 16000 is 3:1, so 8 samples land around 3.
+        assert!(
+            result.len() >= 2 && result.len() <= 4,
+            "expected about 3 samples, got {}",
+            result.len()
+        );
     }
 
     #[test]
     fn test_resample_upsample() {
         let samples = vec![1.0, 2.0];
-        let result = resample(&samples, 8000, 16000);
-        // 8000 -> 16000 is 1:2 ratio, so 2 samples -> 4 samples
+        let result = resample_buffer(&samples, 8000, 16000);
         assert_eq!(result.len(), 4);
     }
 
     #[test]
     fn test_resample_empty() {
         let samples: Vec<f32> = vec![];
-        let result = resample(&samples, 48000, 16000);
-        assert!(result.is_empty());
+        assert!(resample_buffer(&samples, 48000, 16000).is_empty());
     }
 }
