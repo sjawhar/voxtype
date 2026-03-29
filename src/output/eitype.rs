@@ -13,6 +13,26 @@ use crate::error::OutputError;
 use std::process::Stdio;
 use tokio::process::Command;
 
+const KDE_MIN_TYPE_DELAY_MS: u32 = 1;
+
+/// KDE can acknowledge a zero-delay eitype process even when KWin has dropped
+/// the tail of a large key-event burst. Keep explicit pacing choices intact,
+/// but use the smallest working delay when KDE users leave the generic delay
+/// at its default of zero.
+fn effective_type_delay_ms(configured_delay_ms: u32, current_desktop: Option<&str>) -> u32 {
+    let is_kde = current_desktop.is_some_and(|desktop| {
+        desktop
+            .split(':')
+            .any(|component| component.eq_ignore_ascii_case("kde"))
+    });
+
+    if is_kde && configured_delay_ms == 0 {
+        KDE_MIN_TYPE_DELAY_MS
+    } else {
+        configured_delay_ms
+    }
+}
+
 /// eitype-based text output
 pub struct EitypeOutput {
     /// Whether to send Enter key after output
@@ -49,10 +69,20 @@ impl EitypeOutput {
         if let Some(ref layout) = xkb_layout {
             tracing::debug!("eitype: using keyboard layout '{}'", layout);
         }
+        let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let effective_type_delay_ms =
+            effective_type_delay_ms(type_delay_ms, current_desktop.as_deref());
+        if effective_type_delay_ms != type_delay_ms {
+            tracing::debug!(
+                configured_delay_ms = type_delay_ms,
+                effective_delay_ms = effective_type_delay_ms,
+                "Applying safe eitype pacing on KDE"
+            );
+        }
         Self {
             auto_submit,
             append_text,
-            type_delay_ms,
+            type_delay_ms: effective_type_delay_ms,
             pre_type_delay_ms,
             shift_enter_newlines,
             xkb_layout,
@@ -103,8 +133,8 @@ impl EitypeOutput {
         debug_args.push(format!("\"{}\"", text.chars().take(20).collect::<String>()));
         tracing::debug!("Running: {}", debug_args.join(" "));
 
+        push_text_arg(&mut cmd, text);
         let output = cmd
-            .arg(text)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
@@ -186,6 +216,13 @@ impl EitypeOutput {
     }
 }
 
+/// Append the text to type after a `--` end-of-options separator, so text
+/// that starts with a dash (`- list item`) is typed rather than parsed as a
+/// flag. wtype and ydotool already guard their text the same way.
+fn push_text_arg(cmd: &mut Command, text: &str) {
+    cmd.arg("--").arg(text);
+}
+
 #[async_trait::async_trait]
 impl TextOutput for EitypeOutput {
     async fn output(&self, text: &str) -> Result<(), OutputError> {
@@ -235,10 +272,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_kde_zero_delay_uses_safe_minimum() {
+        assert_eq!(effective_type_delay_ms(0, Some("KDE")), 1);
+        assert_eq!(effective_type_delay_ms(0, Some("KDE:Plasma")), 1);
+    }
+
+    #[test]
+    fn test_kde_explicit_delay_is_preserved() {
+        assert_eq!(effective_type_delay_ms(2, Some("KDE")), 2);
+    }
+
+    #[test]
+    fn test_other_desktops_keep_zero_delay() {
+        assert_eq!(effective_type_delay_ms(0, Some("GNOME")), 0);
+        assert_eq!(effective_type_delay_ms(0, None), 0);
+    }
+
+    #[test]
     fn test_new() {
         let output = EitypeOutput::new(false, None, 0, 0, false, None, None);
         assert!(!output.auto_submit);
-        assert_eq!(output.type_delay_ms, 0);
+        let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        assert_eq!(
+            output.type_delay_ms,
+            effective_type_delay_ms(0, current_desktop.as_deref())
+        );
         assert_eq!(output.pre_type_delay_ms, 0);
         assert!(!output.shift_enter_newlines);
         assert!(output.xkb_layout.is_none());
@@ -261,7 +319,11 @@ mod tests {
     #[test]
     fn test_new_with_pre_type_delay() {
         let output = EitypeOutput::new(false, None, 0, 200, false, None, None);
-        assert_eq!(output.type_delay_ms, 0);
+        let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        assert_eq!(
+            output.type_delay_ms,
+            effective_type_delay_ms(0, current_desktop.as_deref())
+        );
         assert_eq!(output.pre_type_delay_ms, 200);
     }
 
@@ -322,6 +384,15 @@ mod tests {
         output.apply_layout_args(&mut cmd, &mut debug_args);
         assert!(debug_args.iter().any(|s| s == "-l de"));
         assert!(debug_args.iter().any(|s| s == "--variant nodeadkeys"));
+    }
+
+    #[test]
+    fn test_text_arg_follows_end_of_options_separator() {
+        let mut cmd = Command::new("eitype");
+        cmd.arg("-d").arg("5");
+        push_text_arg(&mut cmd, "- list item");
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(args, ["-d", "5", "--", "- list item"]);
     }
 
     #[test]

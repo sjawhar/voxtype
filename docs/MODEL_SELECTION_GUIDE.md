@@ -2,7 +2,7 @@
 
 This guide helps you choose the right transcription engine and model for voxtype v0.6.0. The choice depends on your language, hardware, and how you use dictation.
 
-Voxtype has seven transcription engines. Two are bundled with the standard binary (Whisper and Remote Whisper). The other five require the ONNX binary variant.
+Voxtype includes local engines plus two native cloud providers. Whisper, Remote Whisper, Deepgram, and Soniox ship in every binary; ONNX engines require an ONNX binary variant.
 
 ---
 
@@ -17,9 +17,11 @@ Voxtype has seven transcription engines. Two are bundled with the standard binar
 | **Paraformer** | zh, en | Encoder-predictor-decoder | 220 - 487 MB | Fast | No | ONNX |
 | **Dolphin** | 40+ langs, 22 Chinese dialects | CTC E-Branchformer | 198 MB | Fast | No | ONNX |
 | **Omnilingual** | 1600+ | CTC wav2vec2 | 3.9 GB | Moderate | No | ONNX |
-| **Soniox** (cloud) | 60+ | Cloud (WebSocket / REST) | n/a (no local model) | Cloud-bound | Yes | Soniox feature |
+| **Cohere** | 14 | Encoder-decoder | 1.5 - 3.9 GB | Slow (CPU) | Yes | ONNX |
+| **Soniox** (cloud) | 60+ | Cloud (WebSocket / REST) | n/a (no local model) | Cloud-bound | Yes | Built-in |
+| **Deepgram** (cloud) | Multilingual | Cloud (WebSocket / HTTPS) | n/a (no local model) | Cloud-bound | Yes | Built-in |
 
-**Soniox** is different from the others — it's a paid cloud service over WebSocket / REST. No local model, no GPU. Sub-second partial latency. Strong for non-English languages where local Whisper-based engines struggle on lower-end hardware. Requires `cargo build --features soniox` and a `SONIOX_API_KEY`. See [SONIOX.md](SONIOX.md) for the full story.
+**Deepgram** streams dictation while you speak and types each phrase at a pause, or sends a completed recording as a WAV, which makes it a simple fit for low-power computers. **Soniox** supports streaming partials as well as REST. Both are paid cloud services and send audio off-device. See [DEEPGRAM.md](DEEPGRAM.md) and [SONIOX.md](SONIOX.md).
 
 ---
 
@@ -34,6 +36,7 @@ What language(s) do you speak?
 │   ├─ Want best accuracy + punctuation? → Parakeet TDT (ONNX binary)
 │   ├─ Want smallest/fastest model?      → Moonshine tiny (ONNX binary)
 │   ├─ Want simplest setup?              → Whisper small.en (standard binary)
+│   ├─ Want to offload a slow laptop?    → Deepgram (cloud)
 │   └─ On a laptop / saving battery?     → Whisper small.en + on_demand_loading
 │
 ├─ Chinese (Mandarin or Cantonese)
@@ -43,7 +46,7 @@ What language(s) do you speak?
 │   └─ Chinese dialects?                 → Dolphin
 │
 ├─ Japanese or Korean
-│   ├─ Want a small, fast model?         → Moonshine (tiny-ja/tiny-ko) or SenseVoice
+│   ├─ Want a small, fast model?         → Moonshine (base-ja/tiny-ko) or SenseVoice
 │   └─ Want best quality?                → Whisper large-v3-turbo or SenseVoice
 │
 ├─ European languages (German, French, Spanish, etc.)
@@ -64,10 +67,10 @@ OR — independently of language:
 │   └─ Any of 60+ languages, paid OK?     → Soniox (cloud, sub-100ms partials)
 │
 ├─ Want highest accuracy and don't mind a few seconds of wait?
-│   └─ Soniox async API (cloud, stt-async-v4)
+│   └─ Soniox async API (cloud, stt-async-v6)
 │
 └─ Cannot send audio off-device (privacy-sensitive)?
-    └─ Pick any *local* engine above. Never Soniox.
+    └─ Pick any *local* engine above. Never Deepgram or Soniox.
 ```
 
 ---
@@ -228,8 +231,6 @@ Encoder-decoder transformer optimized for edge devices. Processes variable-lengt
 | tiny | 100 MB | English | MIT |
 | base-ja | 237 MB | Japanese | Community (non-commercial) |
 | base-zh | 237 MB | Chinese | Community (non-commercial) |
-| tiny-ja | 100 MB | Japanese | Community (non-commercial) |
-| tiny-zh | 100 MB | Chinese | Community (non-commercial) |
 | tiny-ko | 100 MB | Korean | Community (non-commercial) |
 | tiny-ar | 100 MB | Arabic | Community (non-commercial) |
 
@@ -412,6 +413,47 @@ model = "omnilingual-large"
 
 ---
 
+### 8. Cohere
+
+Cohere's encoder-decoder ASR model. The largest local option here, and the only one whose decoder currently runs on CPU even when the encoder is on a GPU.
+
+**Languages:** 14 — `ar`, `de`, `en`, `es`, `fr`, `hi`, `it`, `ja`, `ko`, `nl`, `pt`, `ru`, `tr`, `zh`.
+
+**Available models:**
+
+| Model | Size | Description |
+|-------|------|-------------|
+| cohere-transcribe-q4f16 | 1.5 GB | q4 weights, fp16 activations. Smallest, GPU-friendly |
+| cohere-transcribe-q4 | 2.0 GB | 4-bit weights. MIGraphX-compatible on AMD |
+| cohere-transcribe-int8 | 2.9 GB | 8-bit weights |
+| cohere-transcribe-fp16 | 3.9 GB | FP16 weights. Highest accuracy, GPU-friendly |
+
+**Config example:**
+
+```toml
+engine = "cohere"
+
+[cohere]
+model = "cohere-transcribe-int8"
+language = "en"
+# threads = 4
+```
+
+Unsupported language codes are rejected at startup with a clear error rather than silently transcribing as English.
+
+**Pros:**
+- Strong accuracy across its 14 languages
+- Punctuation without a post-processing step
+- Four quantizations, so it fits from 1.5 GB up
+
+**Cons:**
+- Largest local models here
+- Slow on CPU; wants a GPU to be comfortable
+- On CUDA the encoder runs on the GPU but the decoder stays on CPU, pending an ONNX Runtime kernel gap
+- Requires ONNX binary
+
+---
+
 ## Notes
 
 ### Character-Based CJK Output
@@ -434,7 +476,7 @@ Use the interactive model selector to browse and download models for any engine:
 voxtype setup model
 ```
 
-This shows all available models across all engines, marks installed models, and handles downloads from HuggingFace.
+This shows all available models across all engines, marks installed models, and handles downloads from Voxtype's model mirror at `models.voxtype.io`, checking each file's SHA-256.
 
 ### On-Demand Loading
 

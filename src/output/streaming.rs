@@ -34,20 +34,20 @@
 //!
 //! ## Post-process hook
 //!
-//! Each finalized segment is run through the configured post-process
-//! command if any, with `VOXTYPE_CONTEXT` set to the
-//! finalized-text-so-far (everything committed *before* this segment).
-//! This mirrors the eager-mode pattern in
-//! [`crate::output::post_process::PostProcessor::process_with_context`].
-//! Running per-segment preserves the latency win of streaming; running
-//! once at end-of-session would defeat it. Skipping the hook entirely
-//! would silently break users who rely on it for spelling/punctuation
-//! cleanup.
+//! The LLM post-process command does not run on typed segments: it needs
+//! a completed transcript, and running it per segment would rewrite text
+//! already at the cursor. With `[output] streaming_commit = "on_stop"`, the
+//! daemon gives the session no output chain: the session holds the whole
+//! raw transcript through the `_silent` methods, and the daemon delivers it
+//! once through the batch result path, post-processing included.
 
 use crate::error::OutputError;
-use crate::output::post_process::PostProcessor;
-use crate::output::{output_with_fallback, OutputOptions, TextOutput};
+use crate::output::{deliver_with_fallback, Delivered, OutputOptions, TextOutput};
+use crate::text::vocabulary::Vocabulary;
+use crate::text::TextProcessor;
+#[cfg(not(test))]
 use std::process::Stdio;
+#[cfg(not(test))]
 use tokio::process::Command;
 
 /// A streaming output session: types finalized segments incrementally,
@@ -65,8 +65,25 @@ pub struct StreamingSession {
     /// post-processor returned (since the post-processor is allowed to
     /// reformat). For accurate rewinding we count *typed* output.
     typed_chars: usize,
-    /// Most recent partial text (for status only; never typed).
+    /// The partial not yet finalized: typed as it arrives in a typing
+    /// session, only held in one that types nothing.
     partial: String,
+    history_context: Option<crate::history::recorder::DeliveryContext>,
+    history_raw_finalized: String,
+    history_raw_partial: String,
+    output_error: Option<String>,
+    last_delivery: Option<Delivered>,
+    /// Text committed silently after earlier text was typed: what a backend
+    /// sent once a stop disowned the typing surface. It is always the end
+    /// of `finalized_text` and `partial`, so delivering it appends to what
+    /// is on screen. Empty in sessions that never type (file output).
+    held: String,
+    /// How many bytes at the end of `partial` are also in `held`.
+    held_partial_len: usize,
+    /// Set when a silent revision removed characters that were typed.
+    /// Nothing deletes text on screen after a stop, so the held text is not
+    /// typed then: it would follow the stale characters.
+    held_revises_typed: bool,
 }
 
 impl StreamingSession {
@@ -76,12 +93,82 @@ impl StreamingSession {
             finalized_text: String::new(),
             typed_chars: 0,
             partial: String::new(),
+            history_context: None,
+            history_raw_finalized: String::new(),
+            history_raw_partial: String::new(),
+            output_error: None,
+            last_delivery: None,
+            held: String::new(),
+            held_partial_len: 0,
+            held_revises_typed: false,
         }
+    }
+
+    pub fn with_history_context(
+        mut self,
+        context: Option<crate::history::recorder::DeliveryContext>,
+    ) -> Self {
+        self.history_context = context;
+        self
+    }
+
+    /// Engine wording before cleanup, including an unfinished or undelivered
+    /// tail. Not accumulated when this session is not collecting history.
+    pub fn history_raw_text(&self) -> String {
+        format!("{}{}", self.history_raw_finalized, self.history_raw_partial)
+    }
+
+    pub fn output_error(&self) -> Option<&str> {
+        self.output_error.as_deref()
+    }
+
+    pub fn last_delivery(&self) -> Option<&Delivered> {
+        self.last_delivery.as_ref()
+    }
+
+    fn note_delivery(&mut self, result: Result<Delivered, OutputError>) -> Result<(), OutputError> {
+        match result {
+            Ok(mut delivery) => {
+                delivery.fell_back |= self
+                    .last_delivery
+                    .as_ref()
+                    .is_some_and(|last| last.fell_back);
+                self.last_delivery = Some(delivery);
+                Ok(())
+            }
+            Err(error) => {
+                if self.output_error.is_none() {
+                    self.output_error = Some(error.to_string());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn finalize_history_raw(&mut self, text: &str) {
+        if self.history_context.is_some() {
+            self.history_raw_finalized
+                .push_str(&self.history_raw_partial);
+            self.history_raw_partial.clear();
+            self.history_raw_finalized.push_str(text);
+        }
+    }
+
+    fn revise_history_raw(&mut self, backspace: usize) {
+        let remaining = self
+            .history_raw_partial
+            .chars()
+            .count()
+            .saturating_sub(backspace);
+        self.history_raw_partial = self.history_raw_partial.chars().take(remaining).collect();
     }
 
     /// Update the in-memory partial text. Returns the new partial for
     /// callers that want to mirror it into status files / Waybar.
     pub fn observe_partial(&mut self, text: String) -> &str {
+        if self.history_context.is_some() {
+            self.history_raw_partial = text.clone();
+        }
         self.partial = text;
         &self.partial
     }
@@ -107,11 +194,17 @@ impl StreamingSession {
         pre_output_command: Option<&str>,
         post_output_command: Option<&str>,
     ) -> Result<(), OutputError> {
+        debug_assert!(self.held.is_empty(), "typed output after text was held");
         if new_partial.is_empty() {
             return Ok(());
         }
+        if self.history_context.is_some() {
+            self.history_raw_partial.push_str(&new_partial);
+        }
 
+        let history_context = self.history_context.clone();
         let opts = OutputOptions {
+            history_context: history_context.as_ref(),
             pre_output_command,
             post_output_command,
             // Streaming output runs while the hotkey is held — modifiers
@@ -120,7 +213,8 @@ impl StreamingSession {
             wait_for_modifier_release: false,
             modifier_release_timeout: std::time::Duration::from_millis(0),
         };
-        output_with_fallback(chain, &new_partial, opts).await?;
+        let result = deliver_with_fallback(chain, &new_partial, opts).await;
+        self.note_delivery(result)?;
 
         self.typed_chars += new_partial.chars().count();
         self.partial.push_str(&new_partial);
@@ -130,6 +224,24 @@ impl StreamingSession {
     /// Clear the partial buffer (e.g., when a Final supersedes it).
     pub fn clear_partial(&mut self) {
         self.partial.clear();
+    }
+
+    /// Counterpart to `type_partial_delta` for a session that types nothing
+    /// (file output, or after a stop took the typing surface away):
+    /// accumulate the delta into the partial buffer without typing anything.
+    /// Such a session has no cursor to type into, but the delta still has to
+    /// be held until the next commit — partials are deltas, not a cumulative
+    /// transcript (see `type_partial_delta`), so dropping this would silently
+    /// lose whatever text was only ever seen as an unfinalized partial.
+    pub fn observe_partial_delta(&mut self, new_partial: &str) {
+        if self.history_context.is_some() {
+            self.history_raw_partial.push_str(new_partial);
+        }
+        self.partial.push_str(new_partial);
+        if self.typed_chars > 0 {
+            self.held.push_str(new_partial);
+            self.held_partial_len += new_partial.len();
+        }
     }
 
     /// Current partial buffer.
@@ -148,12 +260,25 @@ impl StreamingSession {
         self.typed_chars
     }
 
+    /// Drain the existing capture-only backspace backend in private daemon
+    /// contract tests. This accessor is absent from product builds.
+    #[cfg(test)]
+    pub(crate) fn take_test_backspaces() -> Vec<usize> {
+        tests::BACKSPACES.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+    }
+
     /// Type a finalized segment to the output, optionally running it
-    /// through `post_process` first (with `VOXTYPE_CONTEXT` =
-    /// `finalized_text_so_far`).
+    /// through the daemon's [`TextProcessor`] (replacements, spoken
+    /// punctuation) first — a segment becoming final is the one point in
+    /// a streaming session where text stops being provisional, so this is
+    /// where the batch pipeline's processing applies (#669). Partials are
+    /// never processed: they get revised by backend-supplied backspace
+    /// counts that reference the raw text, and transforming them would
+    /// desynchronize that accounting.
     ///
-    /// On output error, the session's internal state is **not**
-    /// updated; the caller can retry or surface the error.
+    /// An append error leaves state unchanged. If a provisional tail was
+    /// deleted before replacement output failed, bookkeeping reflects that
+    /// deletion so cancel-rewind cannot erase earlier finalized text.
     ///
     /// The `pre_output_command` and `post_output_command` hooks fire
     /// *once per segment*, just like end-of-utterance batch output. This
@@ -163,10 +288,70 @@ impl StreamingSession {
         &mut self,
         chain: &[Box<dyn TextOutput>],
         text: &str,
-        _post_process: Option<&PostProcessor>,
+        text_processing: Option<(&TextProcessor, Option<&Vocabulary>)>,
         pre_output_command: Option<&str>,
         post_output_command: Option<&str>,
     ) -> Result<(), OutputError> {
+        debug_assert!(self.held.is_empty(), "typed output after text was held");
+        self.finalize_history_raw(text);
+        // A backend can finalize text that was already typed as a provisional
+        // partial without adding a new tail (Soniox does this commonly). Only
+        // now, at Final, may the cleanup pipeline rewrite it. If correction is
+        // needed, replace the provisional tail; otherwise retain
+        // the existing append-only fast path.
+        let mut text_processing = text_processing;
+        if let Some((tp, vocabulary)) = text_processing {
+            if !self.partial.is_empty() {
+                let raw = format!("{}{}", self.partial, text);
+                let processed = tp.process_with_vocabulary(&raw, vocabulary);
+                if processed != raw {
+                    let provisional_chars = self.partial.chars().count();
+                    let emitted = emit_backspaces(provisional_chars).await;
+                    if emitted == provisional_chars {
+                        let history_context = self.history_context.clone();
+                        let opts = OutputOptions {
+                            history_context: history_context.as_ref(),
+                            pre_output_command,
+                            post_output_command,
+                            wait_for_modifier_release: false,
+                            modifier_release_timeout: std::time::Duration::from_millis(0),
+                        };
+                        // Deletion is already visible even if output fails.
+                        // Account for it before attempting the replacement.
+                        self.typed_chars = self.typed_chars.saturating_sub(emitted);
+                        self.clear_partial();
+                        let result = deliver_with_fallback(chain, &processed, opts).await;
+                        self.note_delivery(result)?;
+                        self.typed_chars =
+                            self.typed_chars.saturating_add(processed.chars().count());
+                        self.finalized_text.push_str(&processed);
+                        return Ok(());
+                    }
+                    text_processing = None;
+                    tracing::warn!(
+                        "Streaming cleanup could not replace provisional text; \
+                         leaving the finalized segment unchanged"
+                    );
+                }
+            }
+        }
+
+        // An empty Final still commits a provisional tail. It types nothing,
+        // but the raw partial must move into finalized bookkeeping.
+        if text.is_empty() && !self.partial.is_empty() {
+            self.finalized_text.push_str(&self.partial);
+            self.clear_partial();
+            return Ok(());
+        }
+
+        let processed;
+        let text = match text_processing {
+            Some((tp, vocabulary)) => {
+                processed = tp.process_with_vocabulary(text, vocabulary);
+                processed.as_str()
+            }
+            None => text,
+        };
         if text.is_empty() {
             self.clear_partial();
             return Ok(());
@@ -177,18 +362,22 @@ impl StreamingSession {
         // a delta, not a cumulative transcript. So type it directly,
         // same as a partial.
         //
-        // post_process is intentionally bypassed during streaming.
-        // Per-segment cleanup would run only against the final tail
-        // (not the cumulative transcript visible at the cursor) and
-        // produce inconsistent output. Users who rely on post_process
-        // should disable streaming for now.
+        // The LLM post_process hook (unlike TextProcessor above) is
+        // intentionally bypassed during streaming. Per-segment cleanup
+        // would run only against the final tail (not the cumulative
+        // transcript visible at the cursor) and produce inconsistent
+        // output. Users who rely on post_process should set
+        // `[output] streaming_commit = "on_stop"` or disable streaming.
+        let history_context = self.history_context.clone();
         let opts = OutputOptions {
+            history_context: history_context.as_ref(),
             pre_output_command,
             post_output_command,
             wait_for_modifier_release: false,
             modifier_release_timeout: std::time::Duration::from_millis(0),
         };
-        output_with_fallback(chain, text, opts).await?;
+        let result = deliver_with_fallback(chain, text, opts).await;
+        self.note_delivery(result)?;
 
         self.typed_chars += text.chars().count();
         // Treat the partial-stream-so-far plus this final tail as the
@@ -196,6 +385,113 @@ impl StreamingSession {
         let finalized_tail = format!("{}{}", self.partial, text);
         self.finalized_text.push_str(&finalized_tail);
         self.clear_partial();
+        Ok(())
+    }
+
+    /// Fold any still-pending `partial` into `finalized_text` without a
+    /// trailing Final segment. For file-output sessions, `commit_segment_silent`
+    /// only runs when the engine happens to emit a `Final` event — but the
+    /// sliding-window engine can legitimately confirm an entire utterance as
+    /// a single `Partial` mid-session (e.g. a short phrase transcribed
+    /// identically on back-to-back ticks) and then have nothing left for
+    /// `final_flush` to send as `Final` at end-of-stream. Without this, that
+    /// text sits in `partial` forever and the session ends with an empty
+    /// `finalized_text`, silently discarding a correct transcription. Call
+    /// this once, at stream end, before reading `finalized_text()`.
+    pub fn finalize_pending_partial(&mut self) {
+        self.finalize_history_raw("");
+        if !self.partial.is_empty() {
+            self.finalized_text.push_str(&self.partial);
+            self.partial.clear();
+            self.held_partial_len = 0;
+        }
+    }
+
+    /// Counterpart to `commit_segment` for a session that types nothing
+    /// (file output, or after a stop took the typing surface away): same
+    /// finalized_text bookkeeping, but skips `output_with_fallback` entirely,
+    /// since there is no cursor or focused window to type into. An empty
+    /// `text` still commits the held partial: Soniox sends an empty Final
+    /// when the tokens it finalizes are the partial it already sent.
+    pub fn commit_segment_silent(&mut self, text: &str) {
+        self.finalize_history_raw(text);
+        self.finalized_text.push_str(&self.partial);
+        self.finalized_text.push_str(text);
+        self.held_partial_len = 0;
+        self.hold(text);
+        self.clear_partial();
+    }
+
+    /// Hold `text`, just committed silently, for [`Self::deliver_held`]
+    /// when earlier text was typed.
+    fn hold(&mut self, text: &str) {
+        if self.typed_chars > 0 {
+            self.held.push_str(text);
+        }
+    }
+
+    /// Text committed silently after earlier text was typed, which is
+    /// what a backend sent once a stop disowned the typing surface.
+    #[cfg(test)]
+    pub(crate) fn held_text(&self) -> &str {
+        &self.held
+    }
+
+    /// Type the held text after what is on screen, processed like a final,
+    /// and count it as typed. Call once, at stream end, after
+    /// [`Self::finalize_pending_partial`]. The text is typed after the
+    /// stop, so the modifier keys of a stop binding are waited out the way
+    /// batch output waits them out. When a revision after the stop reached
+    /// into typed text, nothing is typed: deleting text after a stop could
+    /// delete it in another window, and typing after the stale characters
+    /// would garble the line.
+    pub async fn deliver_held(
+        &mut self,
+        chain: &[Box<dyn TextOutput>],
+        text_processing: Option<(&TextProcessor, Option<&Vocabulary>)>,
+        pre_output_command: Option<&str>,
+        post_output_command: Option<&str>,
+        wait_for_modifier_release: bool,
+        modifier_release_timeout: std::time::Duration,
+    ) -> Result<(), OutputError> {
+        let held = std::mem::take(&mut self.held);
+        self.held_partial_len = 0;
+        if std::mem::take(&mut self.held_revises_typed) {
+            // The transcript holds the revision; the screen does not. Say so,
+            // so history does not record the end as delivered.
+            let reason = "the backend revised text already typed after the stop; \
+                          the text that followed was not typed";
+            tracing::info!("Streaming: {reason}");
+            if self.output_error.is_none() {
+                self.output_error = Some(reason.to_string());
+            }
+            return Ok(());
+        }
+        let processed = match text_processing {
+            Some((tp, vocabulary)) => tp.process_with_vocabulary(&held, vocabulary),
+            None => held.clone(),
+        };
+        debug_assert!(
+            self.finalized_text.ends_with(held.as_str()),
+            "held text is the end of the transcript"
+        );
+        let start = self.finalized_text.len().saturating_sub(held.len());
+        self.finalized_text.truncate(start);
+        self.finalized_text.push_str(&processed);
+        if processed.trim().is_empty() {
+            return Ok(());
+        }
+        let history_context = self.history_context.clone();
+        let opts = OutputOptions {
+            history_context: history_context.as_ref(),
+            pre_output_command,
+            post_output_command,
+            wait_for_modifier_release,
+            modifier_release_timeout,
+        };
+        let result = deliver_with_fallback(chain, &processed, opts).await;
+        self.note_delivery(result)?;
+        self.typed_chars += processed.chars().count();
         Ok(())
     }
 
@@ -207,16 +503,25 @@ impl StreamingSession {
     /// `text` is appended to both cursor and finalized_text. Net effect:
     /// the cursor ends up with the truncated partial + new text, matching
     /// what the daemon's commit_segment would do for a plain Final.
+    ///
+    /// Like `commit_segment`, the committed `text` runs through the
+    /// [`TextProcessor`] when one is given — it is becoming final here —
+    /// while `backspace` stays untouched: it counts raw chars of the
+    /// previously-typed partial, which was never processed.
     pub async fn replace_and_commit(
         &mut self,
         chain: &[Box<dyn TextOutput>],
         backspace: usize,
         text: &str,
+        text_processing: Option<(&TextProcessor, Option<&Vocabulary>)>,
         pre_output_command: Option<&str>,
         post_output_command: Option<&str>,
     ) -> Result<(), OutputError> {
-        // Cap backspace at what we've actually typed.
-        let n = backspace.min(self.typed_chars);
+        // Revisions may remove only provisional text, never a prior Final.
+        self.revise_history_raw(backspace);
+        let n = backspace
+            .min(self.partial.chars().count())
+            .min(self.typed_chars);
         if n > 0 {
             let emitted = emit_backspaces(n).await;
             if emitted == 0 {
@@ -239,22 +544,59 @@ impl StreamingSession {
             }
         }
 
-        if !text.is_empty() {
-            let opts = OutputOptions {
-                pre_output_command,
-                post_output_command,
-                wait_for_modifier_release: false,
-                modifier_release_timeout: std::time::Duration::from_millis(0),
-            };
-            output_with_fallback(chain, text, opts).await?;
-            self.typed_chars += text.chars().count();
-            // Treat the (now-truncated) partial + new text as committed,
-            // matching commit_segment's accounting.
-            let finalized_tail = format!("{}{}", self.partial, text);
-            self.finalized_text.push_str(&finalized_tail);
+        self.commit_segment(
+            chain,
+            text,
+            text_processing,
+            pre_output_command,
+            post_output_command,
+        )
+        .await
+    }
+
+    /// Counterpart to `replace_and_commit` for a session that types nothing
+    /// (file output, or after a stop took the typing surface away): no real
+    /// cursor to send backspace keystrokes to, but `backspace` still means
+    /// the same thing — trim that many trailing chars off the accumulated
+    /// `partial` (a plain string edit, not a keystroke) before folding the
+    /// (now-truncated) partial tail plus `text` into `finalized_text`.
+    ///
+    /// Originally shipped ignoring `backspace` entirely under the
+    /// assumption that "no cursor" meant "nothing to revise" — wrong:
+    /// `backspace` describes how much of the already-accumulated string
+    /// is stale, independent of whether removing it is a keystroke or a
+    /// string truncation. Found live: revision mode's file-output
+    /// corrections landed as literal concatenations ("Open blue button.
+    /// bubbles." instead of "Open blue bubbles.") because the wrong
+    /// tail was never actually removed.
+    pub fn replace_and_commit_silent(&mut self, backspace: usize, text: &str) {
+        self.revise_history_raw(backspace);
+        self.finalize_history_raw(text);
+        if backspace > 0 {
+            let before = std::mem::take(&mut self.partial);
+            let keep = before.chars().count().saturating_sub(backspace);
+            let cut = before
+                .char_indices()
+                .nth(keep)
+                .map_or(before.len(), |(i, _)| i);
+            self.partial = before[..cut].to_string();
+            // A revision removes the newest characters first: the held
+            // ones, then typed ones, which stay on screen.
+            let removed = before.len() - cut;
+            let from_held = removed.min(self.held_partial_len);
+            self.held.truncate(self.held.len() - from_held);
+            self.held_partial_len -= from_held;
+            if self.typed_chars > 0 && removed > from_held {
+                self.held_revises_typed = true;
+            }
         }
+        // Like `commit_segment_silent`, an empty `text` still commits what
+        // is left of the partial.
+        self.finalized_text.push_str(&self.partial);
+        self.finalized_text.push_str(text);
+        self.held_partial_len = 0;
+        self.hold(text);
         self.clear_partial();
-        Ok(())
     }
 
     /// Best-effort rewind: emit `typed_chars` BackSpace key events via
@@ -294,6 +636,15 @@ impl Default for StreamingSession {
 
 /// Backspace `count` chars using the first available method.
 /// Returns the actual number of backspaces emitted.
+// Unit tests exercise bookkeeping with an in-memory output, never the real
+// focused application. Treat backspaces as successful in that test surface.
+#[cfg(test)]
+async fn emit_backspaces(count: usize) -> usize {
+    tests::BACKSPACES.with(|counts| counts.borrow_mut().push(count));
+    count
+}
+
+#[cfg(not(test))]
 async fn emit_backspaces(count: usize) -> usize {
     if count == 0 {
         return 0;
@@ -310,6 +661,7 @@ async fn emit_backspaces(count: usize) -> usize {
     0
 }
 
+#[cfg(not(test))]
 async fn try_wtype_backspaces(count: usize) -> bool {
     // wtype invocation: `wtype -k BackSpace` repeated. Build args
     // dynamically to send N keypresses in a single subprocess.
@@ -321,6 +673,7 @@ async fn try_wtype_backspaces(count: usize) -> bool {
     matches!(cmd.status().await, Ok(s) if s.success())
 }
 
+#[cfg(not(test))]
 async fn try_dotool_backspaces(count: usize) -> bool {
     // Prefer `dotoolc` whenever dotoold is actually accepting input.
     // Spawning raw `dotool` creates a *new* uinput keyboard per call;
@@ -356,6 +709,7 @@ async fn try_dotool_backspaces(count: usize) -> bool {
     matches!(child.wait().await, Ok(s) if s.success())
 }
 
+#[cfg(not(test))]
 async fn try_ydotool_backspaces(count: usize) -> bool {
     // ydotool key 14:1 14:0 sends BackSpace press+release. Linux key
     // codes: BackSpace = 14.
@@ -373,6 +727,10 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex;
+
+    thread_local! {
+        pub(super) static BACKSPACES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     /// In-memory output that records every typed string. Used to
     /// verify session bookkeeping without spawning subprocesses.
@@ -446,6 +804,284 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_cleanup_preserves_final_delta_separators() {
+        let tp = TextProcessor::new(&crate::config::TextConfig::default());
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+        for delta in ["hello", " world"] {
+            session
+                .commit_segment(&chain, delta, Some((&tp, None)), None, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(rec.typed().concat(), "hello world");
+        assert_eq!(session.finalized_text(), "hello world");
+        assert_eq!(session.typed_chars(), 11);
+    }
+
+    #[tokio::test]
+    async fn default_cleanup_preserves_separators_around_removed_fillers() {
+        let tp = TextProcessor::new(&crate::config::TextConfig::default());
+        for deltas in [
+            vec!["hello", " um world"],
+            vec!["hello um ", "world"],
+            vec!["hello", "", " um ", " world"],
+            vec!["hello  ", "world"],
+        ] {
+            let rec = std::sync::Arc::new(RecordingOutput::new());
+            let chain = chain_with(rec.clone());
+            let mut session = StreamingSession::new();
+            for delta in &deltas {
+                session
+                    .commit_segment(&chain, delta, Some((&tp, None)), None, None)
+                    .await
+                    .unwrap();
+            }
+            let expected = if deltas[0] == "hello  " {
+                "hello  world"
+            } else {
+                "hello world"
+            };
+            assert_eq!(session.finalized_text(), expected, "{deltas:?}");
+            assert_eq!(rec.typed().concat(), expected);
+            assert_eq!(session.typed_chars(), expected.chars().count());
+        }
+    }
+
+    #[tokio::test]
+    async fn default_cleanup_revisions_preserve_prior_final_and_split_vocabulary() {
+        let vocabulary = Vocabulary::load(&crate::config::VocabularyConfig {
+            terms: vec!["Voxtype".into()],
+            terms_file: None,
+        })
+        .unwrap();
+        let tp = TextProcessor::new(&crate::config::TextConfig::default());
+        for (partial, backspace, tail, expected, deletions) in [
+            (" wor", 0, "ld", "hello world", vec![]),
+            (" wrong", 999, " world", "hello world", vec![6]),
+            (" Vox ty", 2, "tipe", "hello Voxtype", vec![2, 5]),
+            (" um", 0, "", "hello", vec![3]),
+            (" world", 0, "", "hello world", vec![]),
+        ] {
+            BACKSPACES.with(|counts| counts.borrow_mut().clear());
+            let rec = std::sync::Arc::new(RecordingOutput::new());
+            let chain = chain_with(rec.clone());
+            let mut session = StreamingSession::new();
+            session
+                .commit_segment(&chain, "hello", Some((&tp, None)), None, None)
+                .await
+                .unwrap();
+            session
+                .type_partial_delta(&chain, partial.into(), None, None)
+                .await
+                .unwrap();
+            session
+                .replace_and_commit(
+                    &chain,
+                    backspace,
+                    tail,
+                    Some((&tp, Some(&vocabulary))),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(session.finalized_text(), expected, "{partial:?}, {tail:?}");
+            assert_eq!(session.typed_chars(), expected.chars().count());
+            assert!(session.finalized_text().starts_with("hello"));
+            assert_eq!(session.partial(), "");
+            BACKSPACES.with(|counts| assert_eq!(*counts.borrow(), deletions));
+        }
+    }
+
+    /// #669: a segment becoming final is where streaming text stops being
+    /// provisional, so the daemon's replacements and spoken punctuation
+    /// apply there — what reaches the cursor is the processed text, and
+    /// typed_chars/finalized_text account for what was actually typed.
+    #[tokio::test]
+    async fn final_segments_apply_text_processing() {
+        let config = crate::config::TextConfig {
+            spoken_punctuation: true,
+            replacements: [("vox type".to_string(), "voxtype".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let tp = TextProcessor::new(&config);
+
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+        session
+            .commit_segment(
+                &chain,
+                "I use vox type period",
+                Some((&tp, None)),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.typed(), vec!["I use voxtype.".to_string()]);
+        assert_eq!(session.finalized_text(), "I use voxtype.");
+        assert_eq!(session.typed_chars(), "I use voxtype.".chars().count());
+
+        // Replace commits are finals too: the correction text is processed,
+        // while the backspace count still refers to the raw partial tail.
+        let mut session = StreamingSession::new();
+        session
+            .type_partial_delta(&chain, "raw tail".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .replace_and_commit(&chain, 4, "vox type comma", Some((&tp, None)), None, None)
+            .await
+            .unwrap();
+        assert_eq!(rec.typed().last().unwrap(), "raw voxtype,");
+    }
+
+    #[tokio::test]
+    async fn profile_vocabulary_only_changes_final_streaming_text() {
+        let vocabulary =
+            crate::text::vocabulary::Vocabulary::load(&crate::config::VocabularyConfig {
+                terms: vec!["Voxtype".into()],
+                terms_file: None,
+            })
+            .unwrap();
+        let config = crate::config::TextConfig {
+            replacements: [("Voxtype".to_string(), "VOXTYPE".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let tp = TextProcessor::new(&config);
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+
+        session
+            .type_partial_delta(&chain, "draft ".into(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(rec.typed(), vec!["draft "]);
+
+        // A separate final segment is corrected. The provisional call above
+        // deliberately had no processor/vocabulary input and stayed raw.
+        let mut session = StreamingSession::new();
+        session
+            .commit_segment(
+                &chain,
+                "Vox tipe",
+                Some((&tp, Some(&vocabulary))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.typed(), vec!["draft ", "VOXTYPE"]);
+        assert_eq!(session.finalized_text(), "VOXTYPE");
+    }
+
+    #[tokio::test]
+    async fn finalized_partial_runs_lard_without_a_vocabulary() {
+        let tp = TextProcessor::new_for_language(
+            &crate::config::TextConfig {
+                lard_disfluency: true,
+                lard_model_path: Some(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("assets/models/lard-disfluency-v1.vxdf"),
+                ),
+                filter_filler_words: false,
+                ..Default::default()
+            },
+            Some("en"),
+        );
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+        session
+            .type_partial_delta(
+                &chain,
+                "I need a flight no I need a hotel".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        session
+            .commit_segment(&chain, "", Some((&tp, None)), None, None)
+            .await
+            .unwrap();
+        assert_eq!(session.finalized_text(), "I need a hotel");
+        assert_eq!(rec.typed().last().unwrap(), "I need a hotel");
+        assert_eq!(session.typed_chars(), "I need a hotel".chars().count());
+    }
+
+    #[tokio::test]
+    async fn replacement_final_corrects_vocabulary_across_provisional_boundary() {
+        let vocabulary = Vocabulary::load(&crate::config::VocabularyConfig {
+            terms: vec!["Voxtype".into()],
+            terms_file: None,
+        })
+        .unwrap();
+        let tp = TextProcessor::new(&crate::config::TextConfig::default());
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+        session
+            .commit_segment(&chain, "previous. ", None, None, None)
+            .await
+            .unwrap();
+        session
+            .type_partial_delta(&chain, "Vox typo".into(), None, None)
+            .await
+            .unwrap();
+        session
+            .replace_and_commit(
+                &chain,
+                4,
+                "tipe",
+                Some((&tp, Some(&vocabulary))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(session.finalized_text(), "previous. Voxtype");
+        assert_eq!(rec.typed().last().unwrap(), "Voxtype");
+        assert_eq!(session.typed_chars(), "previous. Voxtype".chars().count());
+    }
+
+    #[tokio::test]
+    async fn failed_retyping_accounts_for_deleted_provisional_text() {
+        let vocabulary = Vocabulary::load(&crate::config::VocabularyConfig {
+            terms: vec!["Voxtype".into()],
+            terms_file: None,
+        })
+        .unwrap();
+        let tp = TextProcessor::new(&crate::config::TextConfig::default());
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec);
+        let mut session = StreamingSession::new();
+        session
+            .commit_segment(&chain, "previous. ", None, None, None)
+            .await
+            .unwrap();
+        session
+            .type_partial_delta(&chain, "Vox tipe".into(), None, None)
+            .await
+            .unwrap();
+        assert!(session
+            .commit_segment(&[], "", Some((&tp, Some(&vocabulary))), None, None)
+            .await
+            .is_err());
+        assert_eq!(session.typed_chars(), "previous. ".chars().count());
+        assert_eq!(session.finalized_text(), "previous. ");
+        assert_eq!(session.partial(), "");
+    }
+
+    #[tokio::test]
     async fn typed_chars_counts_unicode_scalars_not_bytes() {
         // Three CJK chars = 3 scalars but 9 UTF-8 bytes. Cancel rewind
         // must use scalars to send one BackSpace per visible char.
@@ -470,6 +1106,98 @@ mod tests {
             .unwrap();
         assert!(rec.typed().is_empty());
         assert_eq!(session.typed_chars(), 0);
+    }
+
+    /// After a stop takes the output away, the session holds what was never
+    /// typed: a final's tail after a typed partial, partials it only
+    /// observed, minus what a revision removed. `deliver_held` types exactly
+    /// that after the typed text, and a session that never typed holds
+    /// nothing.
+    #[tokio::test]
+    async fn held_text_is_what_was_never_typed() {
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+        session
+            .commit_segment(&chain, "Hello.", None, None, None)
+            .await
+            .unwrap();
+        session
+            .type_partial_delta(&chain, " How ar".into(), None, None)
+            .await
+            .unwrap();
+        // The output is gone from here on.
+        session.commit_segment_silent("e you?");
+        session.observe_partial_delta(" Fine thanks");
+        session.replace_and_commit_silent(7, ", ok.");
+        session.observe_partial_delta(" Bye");
+        session.finalize_pending_partial();
+        assert_eq!(session.held_text(), "e you? Fine, ok. Bye");
+        assert_eq!(
+            session.finalized_text(),
+            "Hello. How are you? Fine, ok. Bye"
+        );
+
+        session
+            .deliver_held(&chain, None, None, None, false, std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(rec.typed().concat(), "Hello. How are you? Fine, ok. Bye");
+        assert_eq!(
+            session.typed_chars(),
+            session.finalized_text().chars().count()
+        );
+        assert_eq!(session.held_text(), "");
+
+        let mut silent_only = StreamingSession::new();
+        silent_only.commit_segment_silent("file output");
+        assert_eq!(silent_only.held_text(), "");
+    }
+
+    /// A revision after the stop that reaches into typed text: nothing after
+    /// a stop deletes text on screen, so the replacement is not typed after
+    /// the stale characters. Soniox's default `type_partials` finalizes
+    /// " hello wor" as "Hello world." this way. A revision of held text
+    /// alone still types.
+    #[tokio::test]
+    async fn a_held_revision_of_typed_text_types_nothing() {
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+        session
+            .type_partial_delta(&chain, " hello wor".into(), None, None)
+            .await
+            .unwrap();
+        let _ = StreamingSession::take_test_backspaces();
+        // The output is gone from here on.
+        session.replace_and_commit_silent(9, "Hello world.");
+        session.finalize_pending_partial();
+
+        session
+            .deliver_held(&chain, None, None, None, false, std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(StreamingSession::take_test_backspaces().is_empty());
+        assert_eq!(rec.typed(), vec![" hello wor"]);
+        assert!(
+            session.output_error().is_some(),
+            "history must not record the untyped end as delivered"
+        );
+
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+        session
+            .commit_segment(&chain, "Hello.", None, None, None)
+            .await
+            .unwrap();
+        session.observe_partial_delta(" wor");
+        session.replace_and_commit_silent(3, "world.");
+        session
+            .deliver_held(&chain, None, None, None, false, std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(rec.typed().concat(), "Hello. world.");
     }
 
     #[tokio::test]
@@ -497,6 +1225,135 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session.partial(), "");
+    }
+
+    #[test]
+    fn finalize_pending_partial_folds_leftover_partial() {
+        // Reproduces the empty-transcript bug: the sliding-window engine
+        // can confirm an entire short utterance as a single Partial
+        // mid-session (see `on_tick`'s growing-mode branch) and then have
+        // nothing left for `final_flush` to send as a terminal Final. A
+        // file-output session that only ever calls `commit_segment_silent`
+        // on a Final event would strand that text in `partial` forever and
+        // write an empty file despite a correct transcription.
+        let mut session = StreamingSession::new();
+        session.observe_partial_delta("turn on Sophie's room.");
+        assert_eq!(session.finalized_text(), "");
+
+        session.finalize_pending_partial();
+
+        assert_eq!(session.finalized_text(), "turn on Sophie's room.");
+        assert_eq!(session.partial(), "");
+    }
+
+    #[test]
+    fn finalize_pending_partial_is_noop_when_already_final() {
+        let mut session = StreamingSession::new();
+        session.commit_segment_silent("hello");
+        session.finalize_pending_partial();
+        assert_eq!(session.finalized_text(), "hello");
+    }
+
+    #[tokio::test]
+    async fn empty_final_commits_provisional_text_without_reprocessing_it() {
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+        session
+            .type_partial_delta(&chain, "already typed".into(), None, None)
+            .await
+            .unwrap();
+
+        session
+            .commit_segment(&chain, "", None, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(rec.typed(), vec!["already typed"]);
+        assert_eq!(session.finalized_text(), "already typed");
+        assert_eq!(session.partial(), "");
+    }
+
+    #[test]
+    fn replace_and_commit_silent_trims_the_wrong_tail_before_appending() {
+        // Reproduces a real bug found live: revision mode's file-output
+        // corrections landed as literal concatenations instead of actual
+        // corrections, because replace_and_commit_silent ignored its
+        // `backspace` argument entirely. "Open blue button." (partial)
+        // then a Replace{backspace: 8, text: " bubbles."} correcting
+        // "button." (7 chars) + its leading space (1) must produce
+        // "Open blue bubbles.", not "Open blue button. bubbles.".
+        let mut session = StreamingSession::new();
+        session.observe_partial_delta("Open blue button.");
+        session.replace_and_commit_silent(8, " bubbles.");
+        assert_eq!(session.finalized_text(), "Open blue bubbles.");
+    }
+
+    #[test]
+    fn replace_and_commit_silent_zero_backspace_is_a_plain_append() {
+        let mut session = StreamingSession::new();
+        session.observe_partial_delta("hello");
+        session.replace_and_commit_silent(0, " world");
+        assert_eq!(session.finalized_text(), "hello world");
+    }
+
+    #[test]
+    fn replace_and_commit_silent_backspace_capped_at_partial_length() {
+        // A backspace count larger than what's actually pending in
+        // `partial` should not panic or reach into already-finalized
+        // text — same invariant `replace_and_commit` (the live-typing
+        // counterpart) relies on: corrections only ever touch the
+        // still-open partial tail, never truly-finalized content.
+        let mut session = StreamingSession::new();
+        session.commit_segment_silent("hello");
+        session.observe_partial_delta(" wor");
+        session.replace_and_commit_silent(999, "world");
+        assert_eq!(session.finalized_text(), "helloworld");
+    }
+
+    /// Soniox sends an empty Final when the finalized tokens equal the
+    /// partial it already sent. The empty Final confirms that partial; it
+    /// must not drop it, as the typing path's `commit_segment` already knows.
+    #[test]
+    fn empty_silent_final_commits_the_held_partial() {
+        let mut session = StreamingSession::new();
+        session.commit_segment_silent("Hello.");
+        session.observe_partial_delta(" How are you?");
+        session.commit_segment_silent("");
+        assert_eq!(session.finalized_text(), "Hello. How are you?");
+        assert_eq!(session.partial(), "");
+    }
+
+    /// A revision with no new text still confirms the trimmed partial.
+    #[test]
+    fn empty_silent_replace_commits_the_trimmed_partial() {
+        let mut session = StreamingSession::new();
+        session.observe_partial_delta("Hello world,");
+        session.replace_and_commit_silent(1, "");
+        assert_eq!(session.finalized_text(), "Hello world");
+        assert_eq!(session.partial(), "");
+    }
+
+    /// After a stop, a partial confirmed by an empty Final is held text
+    /// like any other, and is typed.
+    #[tokio::test]
+    async fn a_held_partial_confirmed_by_an_empty_final_is_typed() {
+        let rec = std::sync::Arc::new(RecordingOutput::new());
+        let chain = chain_with(rec.clone());
+        let mut session = StreamingSession::new();
+        session
+            .type_partial_delta(&chain, "How ar".into(), None, None)
+            .await
+            .unwrap();
+        // The output is gone from here on.
+        session.observe_partial_delta("e you?");
+        session.commit_segment_silent("");
+        assert_eq!(session.held_text(), "e you?");
+        session
+            .deliver_held(&chain, None, None, None, false, std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(rec.typed().concat(), "How are you?");
     }
 
     #[tokio::test]

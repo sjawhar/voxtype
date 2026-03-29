@@ -7,6 +7,7 @@ use std::path::Path;
 use super::advanced_section::AdvancedState;
 use super::audio::AudioState;
 use super::engine::EngineState;
+use super::history_section::HistoryState;
 use super::hotkey::HotkeyState;
 use super::meeting_section::MeetingState;
 use super::notifications_section::NotificationsState;
@@ -29,7 +30,8 @@ pub enum Action {
     ForceQuit,
     /// Move /usr/bin/voxtype to the named variant via pkexec.
     SwitchVariant(Variant),
-    /// Run `voxtype setup model <model>` to download a missing model. The
+    /// Run `voxtype setup --download --model <model>` to download a missing
+    /// model. The
     /// engine name is included only for human-readable feedback.
     DownloadModel {
         engine: String,
@@ -97,6 +99,15 @@ pub struct App {
     /// content pointing the user at the recovery path. Computed at load
     /// time and on `refresh_inventory()`. See #450.
     pub variant_mismatch: Option<VariantMismatch>,
+    /// Modification time of config.toml as of the last moment the daemon
+    /// was known to be in sync with it: TUI startup, or the most recent
+    /// `restart_voxtype_daemon` call. Compared on quit — a newer mtime
+    /// means a save landed that the running daemon has not loaded, so the
+    /// TUI restarts it on the way out. Without this, a config-only change
+    /// (e.g. switching engine on a binary that supports both) saved and
+    /// quit cleanly but never took effect, while variant switches and
+    /// model downloads restarted immediately.
+    pub config_synced_mtime: Option<std::time::SystemTime>,
     /// Lazily loaded Hotkey section state. None until the user opens Hotkey
     /// for the first time (or load fails).
     pub hotkey: Option<HotkeyState>,
@@ -106,6 +117,7 @@ pub struct App {
     pub text: Option<TextState>,
     pub vad: Option<VadState>,
     pub meeting: Option<MeetingState>,
+    pub history: Option<HistoryState>,
     pub notifications: Option<NotificationsState>,
     pub osd: Option<OsdState>,
     pub waybar: Option<WaybarState>,
@@ -129,38 +141,18 @@ fn build_inventory(force_package_mode: bool) -> Inventory {
         if inv.package_lib_dir.is_none() {
             inv.package_lib_dir = Some(Path::new(binary::LIB_DIR).to_path_buf());
         }
-        // If `enumerate_installed()` was skipped because we resolved as Source,
-        // populate the matrix now so cells render with real on-disk state.
+        // Source resolution skips the variant matrix; build it from what is
+        // on disk so the cells render real state.
         if inv.variants.is_empty() {
-            inv.variants = Variant::ALL
-                .iter()
-                .map(|&v| binary::VariantStatus {
-                    variant: v,
-                    binary_name: v.binary_name().to_string(),
-                    installed: Path::new(binary::LIB_DIR).join(v.binary_name()).exists(),
-                    runs_on_this_cpu: variant_runs_on_cpu(v, &inv.cpu),
-                    gpu_available: variant_gpu_available(v, &inv.gpus),
-                    active: inv.active_variant == Some(v),
-                })
-                .collect();
+            inv.variants = binary::variant_statuses(
+                Path::new(binary::LIB_DIR),
+                &inv.cpu,
+                &inv.gpus,
+                inv.active_variant,
+            );
         }
     }
     inv
-}
-
-fn variant_runs_on_cpu(v: Variant, cpu: &binary::Cpu) -> bool {
-    match v.acceleration() {
-        Acceleration::Avx512 | Acceleration::Cuda | Acceleration::Migraphx => cpu.avx512,
-        _ => cpu.avx2,
-    }
-}
-
-fn variant_gpu_available(v: Variant, g: &binary::Gpus) -> bool {
-    match v.acceleration() {
-        Acceleration::Cuda => g.nvidia,
-        Acceleration::Migraphx => g.amd,
-        _ => true,
-    }
 }
 
 impl App {
@@ -182,6 +174,7 @@ impl App {
             quit_pending: false,
             missing_model: detect_missing_model(),
             variant_mismatch,
+            config_synced_mtime: config_file_mtime(),
             hotkey: None,
             audio: None,
             engine: None,
@@ -189,6 +182,7 @@ impl App {
             text: None,
             vad: None,
             meeting: None,
+            history: None,
             notifications: None,
             osd: None,
             waybar: None,
@@ -219,6 +213,9 @@ impl App {
             }
             Section::Meeting if self.meeting.is_none() => {
                 self.meeting = MeetingState::load().ok();
+            }
+            Section::History if self.history.is_none() => {
+                self.history = HistoryState::load().ok();
             }
             Section::Notifications if self.notifications.is_none() => {
                 self.notifications = NotificationsState::load().ok();
@@ -284,10 +281,30 @@ impl App {
         match self.current_section {
             Section::Engine => self.engine.as_ref().is_some_and(|s| s.editing.is_some()),
             Section::Output => self.output.as_ref().is_some_and(|s| s.editing.is_some()),
+            Section::Text => self.text.as_ref().is_some_and(|s| {
+                s.editing.is_some() || s.model_edit.is_some() || s.language_edit.is_some()
+            }),
             Section::Hotkey => self.hotkey.as_ref().is_some_and(|s| s.editing.is_some()),
             Section::Audio => self.audio.as_ref().is_some_and(|s| s.editing.is_some()),
             Section::Waybar => self.waybar.as_ref().is_some_and(|s| s.editing.is_some()),
+            Section::Osd => self.osd.as_ref().is_some_and(|s| s.editing.is_some()),
+            Section::Meeting => self
+                .meeting
+                .as_ref()
+                .is_some_and(|s| s.form.editing.is_some()),
+            Section::History => self
+                .history
+                .as_ref()
+                .is_some_and(|s| s.form.editing.is_some()),
             _ => false,
+        }
+    }
+
+    /// Give sections with background work a chance to fold results in.
+    /// Called once per event-loop tick (so at least every poll interval).
+    pub fn poll_background(&mut self) {
+        if let Some(audio) = self.audio.as_mut() {
+            audio.poll_device_scan();
         }
     }
 
@@ -310,6 +327,7 @@ impl App {
             || self.text.is_some()
             || self.vad.is_some()
             || self.meeting.is_some()
+            || self.history.is_some()
             || self.notifications.is_some()
             || self.osd.is_some()
             || self.waybar.is_some()
@@ -349,6 +367,10 @@ impl App {
             count += 1;
         }
         if let Some(s) = self.meeting.as_mut() {
+            s.save();
+            count += 1;
+        }
+        if let Some(s) = self.history.as_mut() {
             s.save();
             count += 1;
         }
@@ -402,7 +424,7 @@ impl App {
         self.refresh_inventory();
     }
 
-    /// Record the outcome of a `voxtype setup model` invocation onto the
+    /// Record the outcome of a model download invocation onto the
     /// same banner the variant-switch reuses, so the user sees it on the
     /// General screen the next time they focus it.
     pub fn record_download_attempt(
@@ -457,18 +479,19 @@ fn detect_variant_mismatch(inventory: &Inventory) -> Option<VariantMismatch> {
 fn detect_missing_model() -> Option<MissingModel> {
     use crate::config;
     let cfg = config::load_config(None).ok()?;
-    let dir = config::Config::models_dir();
     let (engine_name, model, setup_command) = match cfg.engine {
-        config::TranscriptionEngine::Whisper => {
-            ("whisper", cfg.whisper.model.clone(), "voxtype setup model")
-        }
+        config::TranscriptionEngine::Whisper => (
+            "whisper",
+            cfg.whisper.model.clone(),
+            "voxtype setup --download",
+        ),
         config::TranscriptionEngine::Parakeet => (
             "parakeet",
             cfg.parakeet
                 .as_ref()
                 .map(|c| c.model.clone())
                 .unwrap_or_default(),
-            "voxtype setup model",
+            "voxtype setup --download",
         ),
         config::TranscriptionEngine::Moonshine => (
             "moonshine",
@@ -476,7 +499,7 @@ fn detect_missing_model() -> Option<MissingModel> {
                 .as_ref()
                 .map(|c| c.model.clone())
                 .unwrap_or_default(),
-            "voxtype setup model",
+            "voxtype setup --download",
         ),
         config::TranscriptionEngine::SenseVoice => (
             "sensevoice",
@@ -484,7 +507,7 @@ fn detect_missing_model() -> Option<MissingModel> {
                 .as_ref()
                 .map(|c| c.model.clone())
                 .unwrap_or_default(),
-            "voxtype setup model",
+            "voxtype setup --download",
         ),
         config::TranscriptionEngine::Paraformer => (
             "paraformer",
@@ -492,7 +515,7 @@ fn detect_missing_model() -> Option<MissingModel> {
                 .as_ref()
                 .map(|c| c.model.clone())
                 .unwrap_or_default(),
-            "voxtype setup model",
+            "voxtype setup --download",
         ),
         config::TranscriptionEngine::Dolphin => (
             "dolphin",
@@ -500,7 +523,7 @@ fn detect_missing_model() -> Option<MissingModel> {
                 .as_ref()
                 .map(|c| c.model.clone())
                 .unwrap_or_default(),
-            "voxtype setup model",
+            "voxtype setup --download",
         ),
         config::TranscriptionEngine::Omnilingual => (
             "omnilingual",
@@ -508,26 +531,24 @@ fn detect_missing_model() -> Option<MissingModel> {
                 .as_ref()
                 .map(|c| c.model.clone())
                 .unwrap_or_default(),
-            "voxtype setup model",
+            "voxtype setup --download",
         ),
         // Cohere — checked but model layout differs by rc/0.7.0; skip the
         // disk probe rather than emit a false-positive missing warning.
         config::TranscriptionEngine::Cohere => return None,
-        // Soniox is cloud-only, no local model to probe.
-        config::TranscriptionEngine::Soniox => return None,
+        config::TranscriptionEngine::Gguf => return None,
+        // Cloud engines have no local model to probe.
+        config::TranscriptionEngine::Soniox | config::TranscriptionEngine::Deepgram => return None,
+        // OpenVINO models are stored as multi-file IR directories; skip the
+        // generic probe here until the TUI grows engine-specific validation.
+        config::TranscriptionEngine::OpenVino => return None,
     };
 
     if model.is_empty() {
         return None;
     }
 
-    let installed = if engine_name == "whisper" {
-        dir.join(format!("ggml-{}.bin", model)).exists()
-    } else {
-        let p = dir.join(&model);
-        p.exists()
-    };
-    if installed {
+    if crate::model_catalog::model_installed(engine_name, &model) {
         None
     } else {
         Some(MissingModel {
@@ -537,11 +558,61 @@ fn detect_missing_model() -> Option<MissingModel> {
         })
     }
 }
+
 use crate::daemon_status::is_daemon_running;
+
+/// Modification time of the config file the TUI edits — the same file every
+/// section's `ConfigEditor::load()` writes to, which is the `-c/--config`
+/// override when one was given. Asking the editor rather than resolving the
+/// default keeps the quit-time restart decision (#614) pointed at the file
+/// actually being edited (#595). `None` when the path can't be resolved or
+/// the file doesn't exist.
+pub fn config_file_mtime() -> Option<std::time::SystemTime> {
+    let path = super::config_editor::tui_config_path()?;
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Should quitting the TUI restart the daemon?
+///
+/// Yes exactly when a daemon is alive and the config file changed after the
+/// last known daemon (re)start — the running process is stale with respect
+/// to what the user saved. A stopped daemon needs no restart (the next start
+/// reads the new config, and `systemctl restart` on a stopped service would
+/// start it, which the user didn't ask for). `current` being `None` means
+/// the config file doesn't exist, so there is nothing new to load.
+pub fn should_restart_on_quit(
+    daemon_running: bool,
+    synced: Option<std::time::SystemTime>,
+    current: Option<std::time::SystemTime>,
+) -> bool {
+    daemon_running && current.is_some() && current != synced
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: an engine change saved through the TUI never took effect
+    /// because quitting didn't restart the daemon. Quit must restart exactly
+    /// when a daemon is alive and the config was saved after the daemon's
+    /// last known (re)start.
+    #[test]
+    fn quit_restarts_only_a_running_daemon_with_a_newer_config() {
+        use std::time::{Duration, SystemTime};
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let t1 = t0 + Duration::from_secs(60);
+
+        // Saved after startup, daemon running: restart.
+        assert!(should_restart_on_quit(true, Some(t0), Some(t1)));
+        // Config file created during the session (didn't exist at startup).
+        assert!(should_restart_on_quit(true, None, Some(t1)));
+        // Untouched config: no restart.
+        assert!(!should_restart_on_quit(true, Some(t0), Some(t0)));
+        // Daemon not running: never restart (it would *start* the service).
+        assert!(!should_restart_on_quit(false, Some(t0), Some(t1)));
+        // No config file at all: nothing new for a daemon to load.
+        assert!(!should_restart_on_quit(true, Some(t0), None));
+    }
 
     #[test]
     fn variant_at_finds_known_pairs() {
