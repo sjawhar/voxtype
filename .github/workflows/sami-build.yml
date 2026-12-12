@@ -56,7 +56,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Build release binary
-        run: cargo build --release --features deepgram,gpu-vulkan
+        run: cargo build --release --features gpu-vulkan
 
       - name: Package binary
         run: |
